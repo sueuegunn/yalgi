@@ -3,135 +3,227 @@ use std::{
     fmt::Write as _,
     ops::Range,
     path::PathBuf,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
-use git2::Repository;
+use futures::{StreamExt as _, channel::mpsc};
+use git2::{Oid, Repository};
 use gpui::{
-    Bounds, Context, Hsla, PathBuilder, Pixels, ScrollStrategy, SharedString,
-    UniformListScrollHandle, Window, canvas, div, fill, point, prelude::*, px, rgb, size,
-    uniform_list,
+    Context, Entity, FocusHandle, KeyDownEvent, ScrollStrategy, SharedString, UniformListScrollHandle, Window, canvas,
+    div, prelude::*, px, rgb, uniform_list,
 };
 
 use crate::{
-    graph::RowGraph,
-    history::{self, History},
+    date,
+    date_field::{DateField, Submitted},
+    graph::{self, CHUNK_ROWS, Chunk},
+    graph_paint::{GRAPH_WIDTH, paint_graph},
+    history::{self, Event, History},
 };
 
 const ROW_HEIGHT: f32 = 24.;
-const LANE_WIDTH: f32 = 14.;
-const MAX_VISIBLE_LANES: u16 = 14;
 const INFO_CACHE_LIMIT: usize = 1000;
-const LANE_COLORS: [u32; 8] = [
-    0x4f9cf9, 0xf2777a, 0x7bc77e, 0xf5b85a, 0xb48ef0, 0x4cc3c7, 0xf08fc0, 0xa3b04a,
-];
 
 #[derive(Clone)]
 struct RowText {
     summary: SharedString,
     author: SharedString,
-    date: SharedString,
+}
+
+/// 飛び先。まだ読み込んでいない場所なら、届くまで待つ。
+#[derive(Clone, Copy)]
+enum Jump {
+    Oldest,
+    Time(i64),
+}
+
+enum LoadState {
+    Loading,
+    Finished,
+    Failed(String),
 }
 
 struct Bench {
     output: PathBuf,
     first_render: Option<Duration>,
+    first_rows: Option<Duration>,
     loaded: Option<Duration>,
-    /// 裏での読み込みの開始と終了
-    load_span: (Duration, Duration),
     last_frame: Option<Instant>,
+    /// 読み込み中の最も長いフレーム間隔
+    loading_max: Duration,
     frames: Vec<Duration>,
 }
 
 pub struct HistoryView {
     repo: Option<Repository>,
     history: History,
-    status: SharedString,
-    selected: Option<usize>,
-    texts: HashMap<usize, RowText>,
+    state: LoadState,
+    selected: Option<Oid>,
+    jump: Option<Jump>,
+    texts: HashMap<Oid, RowText>,
     scroll: UniformListScrollHandle,
+    focus: FocusHandle,
+    date_field: Entity<DateField>,
     started: Instant,
     bench: Option<Bench>,
 }
 
 impl HistoryView {
-    pub fn new(
-        path: PathBuf,
-        started: Instant,
-        bench: Option<PathBuf>,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    pub fn new(path: PathBuf, started: Instant, bench: Option<PathBuf>, cx: &mut Context<Self>) -> Self {
         let repo = Repository::discover(&path).ok();
-        let task = cx.background_executor().spawn(async move {
-            let load_started = started.elapsed();
-            let result = history::load(&path);
-            (result, load_started, started.elapsed())
-        });
+        let (sender, mut events) = mpsc::unbounded();
+        let task = cx
+            .background_executor()
+            .spawn(async move { history::load(&path, &mut |event| sender.unbounded_send(event).is_ok()) });
         cx.spawn(async move |this, cx| {
-            let (result, load_started, load_finished) = task.await;
-            this.update(cx, |this, cx| {
-                match result {
-                    Ok(history) => {
-                        this.status = format!("{} コミット", history.oids.len()).into();
-                        this.history = history;
-                    }
-                    Err(error) => {
-                        this.status = format!("開けませんでした: {}", error.message()).into()
-                    }
+            while let Some(event) = events.next().await {
+                if this.update(cx, |this, cx| this.on_event(event, cx)).is_err() {
+                    return;
                 }
-                if let Some(bench) = &mut this.bench {
-                    bench.loaded = Some(this.started.elapsed());
-                    bench.load_span = (load_started, load_finished);
-                }
+            }
+            if let Err(error) = task.await {
+                this.update(cx, |this, cx| {
+                    this.state = LoadState::Failed(error.message().to_owned());
+                    this.jump = None;
+                    cx.notify();
+                })
+                .ok();
+            }
+        })
+        .detach();
+
+        let date_field = cx.new(DateField::new);
+        cx.subscribe(&date_field, |this, field, Submitted(text), cx| match date::parse_end(text) {
+            Some(time) => this.jump_to(Jump::Time(time), cx),
+            None => field.update(cx, |field, cx| {
+                field.invalid = true;
                 cx.notify();
-            })
-            .ok();
+            }),
         })
         .detach();
 
         Self {
             repo,
             history: History::default(),
-            status: "読み込み中…".into(),
+            state: LoadState::Loading,
             selected: None,
+            jump: None,
             texts: HashMap::new(),
             scroll: UniformListScrollHandle::new(),
+            focus: cx.focus_handle(),
+            date_field,
             started,
             bench: bench.map(|output| Bench {
                 output,
                 first_render: None,
+                first_rows: None,
                 loaded: None,
-                load_span: Default::default(),
                 last_frame: None,
+                loading_max: Duration::ZERO,
                 frames: Vec::new(),
             }),
         }
     }
 
-    fn text(&mut self, row: usize) -> RowText {
-        if let Some(text) = self.texts.get(&row) {
+    fn on_event(&mut self, event: Event, cx: &mut Context<Self>) {
+        match event {
+            Event::Refs(refs) => self.history.refs = refs,
+            Event::Append(chunks) => self.history.chunks.extend(chunks),
+            Event::Replace(chunks) => self.replace_rows(chunks),
+            Event::Finished => {
+                self.state = LoadState::Finished;
+                if let Some(bench) = &mut self.bench {
+                    bench.loaded = Some(self.started.elapsed());
+                }
+            }
+        }
+        self.try_jump();
+        cx.notify();
+    }
+
+    /// 行を並べ直しても、いま見ているコミットが同じ位置に残るようにする。
+    fn replace_rows(&mut self, chunks: Vec<Arc<Chunk>>) {
+        let handle = self.scroll.0.borrow().base_handle.clone();
+        let mut offset = handle.offset();
+        let top = (-offset.y / px(ROW_HEIGHT)).max(0.) as usize;
+        let anchor = (top > 0 && top < self.history.len()).then(|| self.history.oid(top));
+        self.history.chunks = chunks;
+        if let Some(row) = anchor.and_then(|oid| self.history.row_of(oid)) {
+            offset.y -= px(ROW_HEIGHT) * (row as f32 - top as f32);
+            handle.set_offset(offset);
+        }
+    }
+
+    fn jump_to(&mut self, jump: Jump, cx: &mut Context<Self>) {
+        self.jump = Some(jump);
+        self.try_jump();
+        cx.notify();
+    }
+
+    fn jump_to_newest(&mut self, cx: &mut Context<Self>) {
+        self.jump = None;
+        self.scroll.scroll_to_item_strict(0, ScrollStrategy::Top);
+        cx.notify();
+    }
+
+    fn try_jump(&mut self) {
+        let finished = !matches!(self.state, LoadState::Loading);
+        let Some(last) = self.history.len().checked_sub(1) else {
+            if finished {
+                self.jump = None;
+            }
+            return;
+        };
+        let row = match self.jump {
+            None => return,
+            Some(Jump::Oldest) if finished => last,
+            Some(Jump::Oldest) => return,
+            Some(Jump::Time(time)) => {
+                let row = self.history.row_at_time(time);
+                // 日時の順は多少前後するので、余裕を持って先まで読めてから決める
+                if !finished && row + CHUNK_ROWS > last {
+                    return;
+                }
+                row.min(last)
+            }
+        };
+        self.jump = None;
+        self.selected = Some(self.history.oid(row));
+        self.scroll.scroll_to_item_strict(row, ScrollStrategy::Center);
+    }
+
+    fn on_key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        match event.keystroke.key.as_str() {
+            "home" => self.jump_to_newest(cx),
+            "end" => self.jump_to(Jump::Oldest, cx),
+            _ => {}
+        }
+    }
+
+    fn status(&self) -> String {
+        let count = self.history.len();
+        let waiting = if self.jump.is_some() { "（読み込みが届きしだい移動します）" } else { "" };
+        match &self.state {
+            LoadState::Loading => format!("読み込み中… {count} コミット{waiting}"),
+            LoadState::Finished => format!("{count} コミット"),
+            LoadState::Failed(error) => format!("読み込みに失敗しました: {error}（{count} コミットまで表示）"),
+        }
+    }
+
+    fn text(&mut self, oid: Oid) -> RowText {
+        if let Some(text) = self.texts.get(&oid) {
             return text.clone();
         }
-        let info = self
-            .repo
-            .as_ref()
-            .and_then(|repo| history::commit_info(repo, self.history.oids[row]).ok());
+        let info = self.repo.as_ref().and_then(|repo| history::commit_info(repo, oid).ok());
         let text = match info {
-            Some(info) => RowText {
-                summary: info.summary.into(),
-                author: info.author.into(),
-                date: info.date.into(),
-            },
-            None => RowText {
-                summary: "(読み込めないコミット)".into(),
-                author: "".into(),
-                date: "".into(),
-            },
+            Some(info) => RowText { summary: info.summary.into(), author: info.author.into() },
+            None => RowText { summary: "(読み込めないコミット)".into(), author: "".into() },
         };
         if self.texts.len() >= INFO_CACHE_LIMIT {
             self.texts.clear();
         }
-        self.texts.insert(row, text.clone());
+        self.texts.insert(oid, text.clone());
         text
     }
 
@@ -141,18 +233,16 @@ impl HistoryView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<impl IntoElement + use<>> {
-        let graphs = self.history.graph.rows(range.clone());
+        let gray = rgb(0xa0a4ab);
+        let graphs = graph::rows(&self.history.chunks, range.clone());
         range
             .zip(graphs)
             .map(|(row, graph)| {
-                let text = self.text(row);
-                let refs = self
-                    .history
-                    .refs
-                    .get(&self.history.oids[row])
-                    .cloned()
-                    .unwrap_or_default();
-                let selected = self.selected == Some(row);
+                let oid = self.history.oid(row);
+                let text = self.text(oid);
+                let date = date::format(self.history.time(row));
+                let refs = self.history.refs.get(&oid).cloned().unwrap_or_default();
+                let selected = self.selected == Some(oid);
                 div()
                     .id(row)
                     .flex()
@@ -165,63 +255,51 @@ impl HistoryView {
                     .when(selected, |this| this.bg(rgb(0x2f4a6d)))
                     .when(!selected, |this| this.hover(|this| this.bg(rgb(0x2a2d33))))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.selected = Some(row);
+                        this.selected = Some(oid);
+                        this.jump = None;
                         cx.notify();
                     }))
                     .child(
-                        canvas(
-                            |_, _, _| (),
-                            move |bounds, _, window, _| paint_graph(&graph, bounds, window),
-                        )
-                        .flex_none()
-                        .w(px(LANE_WIDTH * f32::from(MAX_VISIBLE_LANES)))
-                        .h_full(),
-                    )
-                    .children(refs.into_iter().take(3).map(|name| {
-                        div()
+                        canvas(|_, _, _| (), move |bounds, _, window, _| paint_graph(&graph, bounds, window))
                             .flex_none()
-                            .px_1()
-                            .rounded_sm()
-                            .bg(rgb(0x3b5a3f))
-                            .text_xs()
-                            .child(name)
-                    }))
+                            .w(px(GRAPH_WIDTH))
+                            .h_full(),
+                    )
+                    .children(
+                        refs.into_iter()
+                            .take(3)
+                            .map(|name| div().flex_none().px_1().rounded_sm().bg(rgb(0x3b5a3f)).text_xs().child(name)),
+                    )
                     .child(div().flex_1().min_w_0().truncate().child(text.summary))
-                    .child(
-                        div()
-                            .flex_none()
-                            .w(px(160.))
-                            .truncate()
-                            .text_color(rgb(0xa0a4ab))
-                            .child(text.author),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .w(px(130.))
-                            .text_color(rgb(0xa0a4ab))
-                            .child(text.date),
-                    )
+                    .child(div().flex_none().w(px(160.)).truncate().text_color(gray).child(text.author))
+                    .child(div().flex_none().w(px(130.)).text_color(gray).child(date))
             })
             .collect()
     }
 
-    /// 計測モード: 毎フレーム 7 行ずつ送り、フレーム間隔を記録する。
+    /// 計測モード: 読み込み後、毎フレーム 7 行ずつ送り、フレーム間隔を記録する。
     fn bench_step(&mut self, window: &mut Window) {
         const WARMUP: usize = 30;
         const FRAMES: usize = 900;
         let started = self.started;
         let Some(bench) = &mut self.bench else { return };
         bench.first_render.get_or_insert_with(|| started.elapsed());
-        if bench.loaded.is_none() || bench.frames.len() >= FRAMES + WARMUP {
+        if self.history.len() > 0 {
+            bench.first_rows.get_or_insert_with(|| started.elapsed());
+        }
+        if bench.frames.len() >= FRAMES + WARMUP {
             return;
         }
         let now = Instant::now();
-        if let Some(last) = bench.last_frame.replace(now) {
-            bench.frames.push(now - last);
+        let interval = bench.last_frame.replace(now).map(|last| now - last);
+        if bench.loaded.is_none() {
+            bench.loading_max = bench.loading_max.max(interval.unwrap_or_default());
+            window.request_animation_frame();
+            return;
         }
+        bench.frames.extend(interval);
         if bench.frames.len() < FRAMES + WARMUP {
-            let row = (bench.frames.len() * 7) % self.history.graph.len().max(1);
+            let row = (bench.frames.len() * 7) % self.history.len().max(1);
             self.scroll.scroll_to_item_strict(row, ScrollStrategy::Top);
             window.request_animation_frame();
             return;
@@ -232,100 +310,72 @@ impl HistoryView {
         let mut report = String::new();
         let _ = writeln!(
             report,
-            "commits={} first_render_ms={:.0} load_start_ms={:.0} load_end_ms={:.0} loaded_ms={:.0} frame_p50_ms={:.2} p95={:.2} p99={:.2} max={:.2}",
-            self.history.graph.len(),
+            "commits={} first_render_ms={:.0} first_rows_ms={:.0} loaded_ms={:.0} loading_frame_max_ms={:.1} \
+             frame_p50_ms={:.2} p95={:.2} p99={:.2} max={:.2}",
+            self.history.len(),
             ms(bench.first_render.unwrap_or_default()),
-            ms(bench.load_span.0),
-            ms(bench.load_span.1),
+            ms(bench.first_rows.unwrap_or_default()),
             ms(bench.loaded.unwrap_or_default()),
+            ms(bench.loading_max),
             ms(frames[FRAMES / 2]),
             ms(frames[FRAMES * 95 / 100]),
             ms(frames[FRAMES * 99 / 100]),
             ms(frames[FRAMES - 1]),
         );
         if let Err(error) = std::fs::write(&bench.output, report) {
-            self.status = format!("計測結果を書けませんでした: {error}").into();
+            self.state = LoadState::Failed(format!("計測結果を書けませんでした: {error}"));
         }
     }
+}
+
+fn button(id: &'static str, label: &'static str) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .h(px(24.))
+        .px_2()
+        .rounded_sm()
+        .bg(rgb(0x2f3239))
+        .hover(|this| this.bg(rgb(0x3a3e46)))
+        .cursor_pointer()
+        .child(label)
 }
 
 impl Render for HistoryView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.bench_step(window);
+        let toolbar = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_2()
+            .p_2()
+            .bg(rgb(0x17191d))
+            .child(button("newest", "最新へ").on_click(cx.listener(|this, _, _, cx| this.jump_to_newest(cx))))
+            .child(button("oldest", "最古へ").on_click(cx.listener(|this, _, _, cx| this.jump_to(Jump::Oldest, cx))))
+            .child(div().ml_2().child("日時へ移動"))
+            .child(self.date_field.clone());
+        let list = uniform_list("history", self.history.len(), cx.processor(Self::render_rows))
+            .track_scroll(&self.scroll)
+            // 待っている間に自分でスクロールしたら、あとから勝手に動かさない
+            .on_scroll(cx.listener(|this, _, _, cx| {
+                if this.jump.take().is_some() {
+                    cx.notify();
+                }
+            }))
+            .flex_1();
         div()
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::on_key))
             .flex()
             .flex_col()
             .size_full()
             .bg(rgb(0x1e2025))
             .text_color(rgb(0xe3e5e8))
             .text_sm()
-            .child(
-                uniform_list(
-                    "history",
-                    self.history.graph.len(),
-                    cx.processor(Self::render_rows),
-                )
-                .track_scroll(&self.scroll)
-                .flex_1(),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .px_2()
-                    .py_1()
-                    .bg(rgb(0x17191d))
-                    .text_xs()
-                    .child(self.status.clone()),
-            )
+            .child(toolbar)
+            .child(list)
+            .child(div().flex_none().px_2().py_1().bg(rgb(0x17191d)).text_xs().child(self.status()))
     }
-}
-
-fn lane_color(lane: u16) -> Hsla {
-    rgb(LANE_COLORS[usize::from(lane) % LANE_COLORS.len()]).into()
-}
-
-fn paint_graph(graph: &RowGraph, bounds: Bounds<Pixels>, window: &mut Window) {
-    let x = |lane: u16| bounds.left() + px(LANE_WIDTH * (f32::from(lane) + 0.5));
-    let (top, middle, bottom) = (bounds.top(), bounds.center().y, bounds.bottom());
-    let line = px(2.);
-    let visible = |lane: &&u16| **lane < MAX_VISIBLE_LANES;
-
-    for &lane in graph.passing.iter().filter(visible) {
-        let area = Bounds::new(
-            point(x(lane) - line / 2., top),
-            size(line, bounds.size.height),
-        );
-        window.paint_quad(fill(area, lane_color(lane)));
-    }
-    if graph.node >= MAX_VISIBLE_LANES {
-        return;
-    }
-    let node = point(x(graph.node), middle);
-    let ends = graph
-        .incoming
-        .iter()
-        .map(|lane| (lane, top))
-        .chain(graph.outgoing.iter().map(|lane| (lane, bottom)));
-    for (&lane, y) in ends.filter(|(lane, _)| **lane < MAX_VISIBLE_LANES) {
-        if lane == graph.node {
-            let area = Bounds::new(
-                point(node.x - line / 2., y.min(middle)),
-                size(line, bounds.size.height / 2.),
-            );
-            window.paint_quad(fill(area, lane_color(lane)));
-            continue;
-        }
-        let mut path = PathBuilder::stroke(line);
-        path.move_to(node);
-        path.curve_to(point(x(lane), y), point(x(lane), middle));
-        if let Ok(path) = path.build() {
-            window.paint_path(path, lane_color(lane.max(graph.node)));
-        }
-    }
-    let radius = px(4.5);
-    let dot = Bounds::new(
-        point(node.x - radius, node.y - radius),
-        size(radius * 2., radius * 2.),
-    );
-    window.paint_quad(fill(dot, lane_color(graph.node)).corner_radii(radius));
 }

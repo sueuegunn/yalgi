@@ -1,43 +1,107 @@
 //! コミットグラフの配置計算。
 //!
-//! 全行の線を保存すると大きな履歴でメモリを食うため、`CHECKPOINT_INTERVAL` 行ごとの
+//! 全行の線を保存すると大きな履歴でメモリを食うため、`CHUNK_ROWS` 行ごとの
 //! レーン状態だけを保存し、表示する行の線はそこから計算し直す。
+//!
+//! コミットは行番号ではなく、見つけた順の番号 (`id`) で指す。親の行がまだ
+//! 決まっていなくても線を引けるので、履歴を先頭から少しずつ追加できる。
 
-use std::ops::Range;
+use std::{ops::Range, sync::Arc};
 
-const CHECKPOINT_INTERVAL: usize = 512;
+use git2::Oid;
 
-/// 履歴に含まれない親 (shallow clone の境界など)。線は下端まで伸ばし続ける。
+pub const CHUNK_ROWS: usize = 512;
+
+/// 手元にない親 (shallow clone の境界など)。線は下端まで伸ばし続ける。
 pub const MISSING_PARENT: u32 = u32::MAX;
 
-/// 行番号で表した親子関係。親は必ず子より後ろの行にある。
+/// 連続する `CHUNK_ROWS` 行。最後のものだけ短いことがある。
 #[derive(Default)]
-pub struct Parents {
-    offsets: Vec<u32>,
-    rows: Vec<u32>,
+pub struct Chunk {
+    /// 先頭行の直前のレーン状態
+    lanes: Lanes,
+    pub oids: Vec<Oid>,
+    /// コミット日時 (UNIX 秒)
+    pub times: Vec<i64>,
+    pub ids: Vec<u32>,
+    /// 各行の親が `parents` のどこで終わるか
+    parent_ends: Vec<u32>,
+    parents: Vec<u32>,
 }
 
-impl Parents {
-    pub fn push(&mut self, parents: impl IntoIterator<Item = u32>) {
-        if self.offsets.is_empty() {
-            self.offsets.push(0);
+impl Chunk {
+    fn starting_at(lanes: &Lanes) -> Self {
+        let mut lanes = lanes.clone();
+        lanes.0.shrink_to_fit();
+        Self {
+            lanes,
+            oids: Vec::with_capacity(CHUNK_ROWS),
+            times: Vec::with_capacity(CHUNK_ROWS),
+            ids: Vec::with_capacity(CHUNK_ROWS),
+            parent_ends: Vec::with_capacity(CHUNK_ROWS),
+            parents: Vec::new(),
         }
-        self.rows.extend(parents);
-        self.offsets.push(self.rows.len() as u32);
     }
 
-    pub fn len(&self) -> usize {
-        self.offsets.len().saturating_sub(1)
+    pub fn parents(&self, row: usize) -> &[u32] {
+        let start = if row == 0 { 0 } else { self.parent_ends[row - 1] };
+        &self.parents[start as usize..self.parent_ends[row] as usize]
+    }
+}
+
+/// 行を上から順に受け取り、`Chunk` に区切る。
+#[derive(Default)]
+pub struct ChunkBuilder {
+    lanes: Lanes,
+    chunk: Option<Chunk>,
+}
+
+impl ChunkBuilder {
+    /// 1 行追加する。区切りに達したら、できあがった `Chunk` を返す。
+    pub fn push(&mut self, oid: Oid, time: i64, id: u32, parents: &[u32]) -> Option<Arc<Chunk>> {
+        let chunk = self.chunk.get_or_insert_with(|| Chunk::starting_at(&self.lanes));
+        chunk.oids.push(oid);
+        chunk.times.push(time);
+        chunk.ids.push(id);
+        chunk.parents.extend_from_slice(parents);
+        chunk.parent_ends.push(chunk.parents.len() as u32);
+        self.lanes.advance(id, parents, None);
+        if chunk.oids.len() == CHUNK_ROWS { self.finish() } else { None }
     }
 
-    fn of(&self, row: usize) -> &[u32] {
-        &self.rows[self.offsets[row] as usize..self.offsets[row + 1] as usize]
+    /// 途中までの行を取り出す。これ以降は `push` しないこと。
+    pub fn finish(&mut self) -> Option<Arc<Chunk>> {
+        let mut chunk = self.chunk.take()?;
+        chunk.parents.shrink_to_fit();
+        Some(Arc::new(chunk))
     }
+}
 
-    pub fn shrink_to_fit(&mut self) {
-        self.offsets.shrink_to_fit();
-        self.rows.shrink_to_fit();
+pub fn row_count(chunks: &[Arc<Chunk>]) -> usize {
+    chunks.last().map_or(0, |last| (chunks.len() - 1) * CHUNK_ROWS + last.oids.len())
+}
+
+/// 指定した行の線を計算する。
+pub fn rows(chunks: &[Arc<Chunk>], range: Range<usize>) -> Vec<RowGraph> {
+    let end = range.end.min(row_count(chunks));
+    if range.start >= end {
+        return Vec::new();
     }
+    let first = range.start / CHUNK_ROWS;
+    let mut lanes = chunks[first].lanes.clone();
+    let mut rows = Vec::with_capacity(end - range.start);
+    for row in first * CHUNK_ROWS..end {
+        let (chunk, row_in_chunk) = (&chunks[row / CHUNK_ROWS], row % CHUNK_ROWS);
+        let (id, parents) = (chunk.ids[row_in_chunk], chunk.parents(row_in_chunk));
+        if row < range.start {
+            lanes.advance(id, parents, None);
+        } else {
+            let mut out = RowGraph::default();
+            lanes.advance(id, parents, Some(&mut out));
+            rows.push(out);
+        }
+    }
+    rows
 }
 
 /// 1 行分の線。値はすべてレーン番号。
@@ -52,7 +116,7 @@ pub struct RowGraph {
     pub passing: Vec<u16>,
 }
 
-/// 各レーンが次に到達する行。`None` は空き。
+/// 各レーンが次に到達するコミットの id。`None` は空き。
 #[derive(Clone, Default)]
 struct Lanes(Vec<Option<u32>>);
 
@@ -69,23 +133,23 @@ impl Lanes {
         lane as u16
     }
 
-    fn advance(&mut self, row: u32, parents: &[u32], mut out: Option<&mut RowGraph>) {
+    fn advance(&mut self, id: u32, parents: &[u32], mut out: Option<&mut RowGraph>) {
         if let Some(out) = out.as_deref_mut() {
             for (lane, target) in self.0.iter().enumerate() {
                 match target {
-                    Some(target) if *target == row => out.incoming.push(lane as u16),
+                    Some(target) if *target == id => out.incoming.push(lane as u16),
                     Some(_) => out.passing.push(lane as u16),
                     None => {}
                 }
             }
         }
 
-        let node = match self.0.iter().position(|target| *target == Some(row)) {
+        let node = match self.0.iter().position(|target| *target == Some(id)) {
             Some(lane) => lane as u16,
-            None => self.take_free(row),
+            None => self.take_free(id),
         };
         for target in &mut self.0 {
-            if *target == Some(row) {
+            if *target == Some(id) {
                 *target = None;
             }
         }
@@ -94,9 +158,8 @@ impl Lanes {
             out.node = node;
         }
         for (index, &parent) in parents.iter().enumerate() {
-            let existing = (parent != MISSING_PARENT)
-                .then(|| self.0.iter().position(|target| *target == Some(parent)))
-                .flatten();
+            let existing =
+                (parent != MISSING_PARENT).then(|| self.0.iter().position(|target| *target == Some(parent))).flatten();
             let lane = match existing {
                 Some(lane) => lane as u16,
                 None if index == 0 => {
@@ -117,93 +180,35 @@ impl Lanes {
     }
 }
 
-#[derive(Default)]
-pub struct Graph {
-    parents: Parents,
-    checkpoints: Vec<Lanes>,
-}
-
-impl Graph {
-    pub fn new(mut parents: Parents) -> Self {
-        parents.shrink_to_fit();
-        let mut lanes = Lanes::default();
-        let mut checkpoints = Vec::with_capacity(parents.len() / CHECKPOINT_INTERVAL + 1);
-        for row in 0..parents.len() {
-            if row % CHECKPOINT_INTERVAL == 0 {
-                let mut saved = lanes.clone();
-                saved.0.shrink_to_fit();
-                checkpoints.push(saved);
-            }
-            lanes.advance(row as u32, parents.of(row), None);
-        }
-        Self {
-            parents,
-            checkpoints,
-        }
-    }
-
-    pub fn len(&self) -> usize {
-        self.parents.len()
-    }
-
-    pub fn rows(&self, range: Range<usize>) -> Vec<RowGraph> {
-        let end = range.end.min(self.len());
-        if range.start >= end {
-            return Vec::new();
-        }
-        let checkpoint = range.start / CHECKPOINT_INTERVAL;
-        let mut lanes = self.checkpoints[checkpoint].clone();
-        let mut rows = Vec::with_capacity(end - range.start);
-        for row in checkpoint * CHECKPOINT_INTERVAL..end {
-            let parents = self.parents.of(row);
-            if row < range.start {
-                lanes.advance(row as u32, parents, None);
-            } else {
-                let mut out = RowGraph::default();
-                lanes.advance(row as u32, parents, Some(&mut out));
-                rows.push(out);
-            }
-        }
-        rows
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn graph(parents: &[&[u32]]) -> Graph {
-        let mut list = Parents::default();
-        for row in parents {
-            list.push(row.iter().copied());
+    /// 行番号をそのまま id として使う履歴
+    fn graph<P: AsRef<[u32]>>(parents: &[P]) -> Vec<Arc<Chunk>> {
+        let mut builder = ChunkBuilder::default();
+        let mut chunks = Vec::new();
+        for (id, parents) in (0..).zip(parents) {
+            chunks.extend(builder.push(Oid::ZERO_SHA1, 0, id, parents.as_ref()));
         }
-        Graph::new(list)
+        chunks.extend(builder.finish());
+        chunks
     }
 
     fn row(node: u16, incoming: &[u16], outgoing: &[u16], passing: &[u16]) -> RowGraph {
-        RowGraph {
-            node,
-            incoming: incoming.into(),
-            outgoing: outgoing.into(),
-            passing: passing.into(),
-        }
+        RowGraph { node, incoming: incoming.into(), outgoing: outgoing.into(), passing: passing.into() }
     }
 
     #[test]
     fn empty_history() {
-        assert!(Graph::default().rows(0..10).is_empty());
-        assert!(graph(&[]).rows(0..10).is_empty());
+        assert!(rows(&[], 0..10).is_empty());
     }
 
     #[test]
     fn linear_history_uses_one_lane() {
         assert_eq!(
-            graph(&[&[1], &[2], &[]]).rows(0..3),
-            [
-                row(0, &[], &[0], &[]),
-                row(0, &[0], &[0], &[]),
-                row(0, &[0], &[], &[])
-            ]
+            rows(&graph::<&[u32]>(&[&[1], &[2], &[]]), 0..3),
+            [row(0, &[], &[0], &[]), row(0, &[0], &[0], &[]), row(0, &[0], &[], &[])]
         );
     }
 
@@ -211,19 +216,14 @@ mod tests {
     fn merge_opens_and_closes_a_lane() {
         // 0 が 1 と 2 をマージし、どちらも 3 から分岐
         assert_eq!(
-            graph(&[&[1, 2], &[3], &[3], &[]]).rows(0..4),
-            [
-                row(0, &[], &[0, 1], &[]),
-                row(0, &[0], &[0], &[1]),
-                row(1, &[1], &[0], &[0]),
-                row(0, &[0], &[], &[]),
-            ]
+            rows(&graph::<&[u32]>(&[&[1, 2], &[3], &[3], &[]]), 0..4),
+            [row(0, &[], &[0, 1], &[]), row(0, &[0], &[0], &[1]), row(1, &[1], &[0], &[0]), row(0, &[0], &[], &[]),]
         );
     }
 
     #[test]
     fn missing_parents_keep_separate_lanes() {
-        let rows = graph(&[&[MISSING_PARENT], &[MISSING_PARENT]]).rows(0..2);
+        let rows = super::rows(&graph::<&[u32]>(&[&[MISSING_PARENT], &[MISSING_PARENT]]), 0..2);
         assert_eq!(rows[1], row(1, &[], &[1], &[0]));
     }
 
@@ -236,18 +236,15 @@ mod tests {
             seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
             (seed >> 8) % limit
         };
-        let mut parents = Parents::default();
+        let mut parents = Vec::new();
         for r in 0..count {
             let left = count - r - 1;
             let n = if left == 0 { 0 } else { next(3).min(left) };
-            parents.push(
-                (0..n)
-                    .map(|_| r + 1 + next(left.min(40)))
-                    .collect::<Vec<_>>(),
-            );
+            parents.push((0..n).map(|_| r + 1 + next(left.min(40))).collect::<Vec<_>>());
         }
-        let graph = Graph::new(parents);
-        let all = graph.rows(0..count as usize);
+        let graph = graph(&parents);
+        assert_eq!(row_count(&graph), count as usize);
+        let all = rows(&graph, 0..count as usize);
         assert_eq!(all.len(), count as usize);
 
         for (r, pair) in all.windows(2).enumerate() {
@@ -260,7 +257,7 @@ mod tests {
         }
         for start in [0, 1, 511, 512, 513, 1500, 2990] {
             let end = (start + 60).min(count as usize);
-            assert_eq!(graph.rows(start..end), all[start..end]);
+            assert_eq!(rows(&graph, start..end), all[start..end]);
         }
     }
 }
