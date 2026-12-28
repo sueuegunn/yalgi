@@ -1,0 +1,13 @@
+[package]
+name = "yalgi"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+git2 = { version = "0.22.0", default-features = false }
+gpui = "0.3.0"
+gpui_platform = "0.3.0"
+
+[profile.release]
+lto = "thin"
+strip = "debuginfo"
