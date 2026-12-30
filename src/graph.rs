@@ -158,15 +158,15 @@ impl Lanes {
             out.node = node;
         }
         for (index, &parent) in parents.iter().enumerate() {
-            let existing =
-                (parent != MISSING_PARENT).then(|| self.0.iter().position(|target| *target == Some(parent))).flatten();
-            let lane = match existing {
-                Some(lane) => lane as u16,
-                None if index == 0 => {
-                    self.0[node as usize] = Some(parent);
-                    node
+            let lane = if index == 0 {
+                // 同じ親へ向かう線がほかにあっても、枝分かれした行が分かるように、親の行まで合流させない
+                self.0[node as usize] = Some(parent);
+                node
+            } else {
+                match self.0.iter().position(|target| parent != MISSING_PARENT && *target == Some(parent)) {
+                    Some(lane) => lane as u16,
+                    None => self.take_free(parent),
                 }
-                None => self.take_free(parent),
             };
             if let Some(out) = out.as_deref_mut()
                 && !out.outgoing.contains(&lane)
@@ -217,7 +217,16 @@ mod tests {
         // 0 が 1 と 2 をマージし、どちらも 3 から分岐
         assert_eq!(
             rows(&graph::<&[u32]>(&[&[1, 2], &[3], &[3], &[]]), 0..4),
-            [row(0, &[], &[0, 1], &[]), row(0, &[0], &[0], &[1]), row(1, &[1], &[0], &[0]), row(0, &[0], &[], &[]),]
+            [row(0, &[], &[0, 1], &[]), row(0, &[0], &[0], &[1]), row(1, &[1], &[1], &[0]), row(0, &[0, 1], &[], &[]),]
+        );
+    }
+
+    #[test]
+    fn merged_root_does_not_look_like_the_continuation() {
+        // 0 と 1 の最初の親は 3。1 は、親のない 2 もマージしている
+        assert_eq!(
+            rows(&graph::<&[u32]>(&[&[3], &[3, 2], &[], &[]]), 0..4),
+            [row(0, &[], &[0], &[]), row(1, &[], &[1, 2], &[0]), row(2, &[2], &[], &[0, 1]), row(0, &[0, 1], &[], &[]),]
         );
     }
 
