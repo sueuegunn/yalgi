@@ -9,7 +9,7 @@ use std::{
 use futures::{StreamExt as _, channel::mpsc};
 use git2::{Oid, Repository};
 use gpui::{
-    AnyElement, App, Context, DispatchPhase, EventEmitter, FocusHandle, KeyDownEvent, ScrollDelta, ScrollEvent,
+    AnyElement, App, Context, DispatchPhase, Div, EventEmitter, FocusHandle, KeyDownEvent, ScrollDelta, ScrollEvent,
     SharedString, TextStyle, UniformListScrollHandle, Window, canvas, div, point, prelude::*, px, rgb, rgba,
     uniform_list,
 };
@@ -303,8 +303,9 @@ impl HistoryView {
 
     /// ウィンドウの幅が変わったら、名前を並べ直す。
     fn fit_names(&mut self, window: &Window, cx: &App) {
-        let width = f32::from(window.viewport_size().width) - SIDEBAR_WIDTH - GRAPH_WIDTH - ROW_PADDING * 2. - ROW_GAP;
-        let width = width.max(1.);
+        let list_width = f32::from(window.viewport_size().width) - SIDEBAR_WIDTH;
+        // 上端に固定する年月日と重ならないように、日時の列の手前で折り返す
+        let width = (list_width - GRAPH_WIDTH - DATE_WIDTH - ROW_PADDING * 2. - ROW_GAP * 2.).max(1.);
         if self.names_width == width {
             return;
         }
@@ -532,8 +533,32 @@ impl HistoryView {
             return blank.into_iter().collect();
         }
         let first = self.lines.at(range.start).row();
-        // 画面のいちばん上のコミットには、年月日を全部出す
-        let mut date_above: Option<Date> = None;
+        // いちばん上の行には、コミットの行でなくても年月日を全部出す
+        let top = range.start;
+        let pinned = match self.lines.at(top) {
+            Line::Commit(row) if !self.is_gap(row) => None,
+            line => (0..=line.row()).rev().find(|row| !self.is_gap(*row)).map(|row| Date::new(self.shown().time(row))),
+        };
+        let mut date_above = pinned.clone();
+        let pin = |index: usize, line: AnyElement| match &pinned {
+            Some(date) if index == top => div()
+                .relative()
+                .w_full()
+                .h(px(ROW_HEIGHT))
+                .child(line)
+                .child(
+                    render_day(date, [true; 3])
+                        .absolute()
+                        .top_0()
+                        .right(px(ROW_PADDING))
+                        .h_full()
+                        .items_center()
+                        .w(px(DATE_WIDTH))
+                        .text_color(gray),
+                )
+                .into_any_element(),
+            _ => line,
+        };
         let highlight = self.branch.as_ref().map(|(_, highlight)| highlight);
         let graphs = graph::rows(&self.shown().chunks, first..self.lines.at(range.end - 1).row() + 1, highlight);
         range
@@ -542,7 +567,7 @@ impl HistoryView {
                 let row = line.row();
                 let graph = graphs[row - first].clone();
                 if let Some(count) = self.overview.skipped.get(row).copied().filter(|count| *count > 0) {
-                    return render_gap(graph, count).into_any_element();
+                    return pin(index, render_gap(graph, count).into_any_element());
                 }
                 let oid = self.shown().oid(row);
                 let selected = self.selected == Some(oid);
@@ -563,12 +588,12 @@ impl HistoryView {
                         this.jump = None;
                         cx.notify();
                     }));
-                if let Line::Names { index, .. } = line {
+                if let Line::Names { index: nth, .. } = line {
                     let ends = &self.name_ends[&oid];
-                    let start = if index == 0 { 0 } else { ends[index - 1] };
-                    let names = self.history.refs.labels[&oid][start..ends[index]].to_vec();
+                    let start = if nth == 0 { 0 } else { ends[nth - 1] };
+                    let names = self.history.refs.labels[&oid][start..ends[nth]].to_vec();
                     let lanes = graph.below();
-                    return base
+                    let names = base
                         .child(
                             canvas(
                                 |_, _, _| (),
@@ -602,14 +627,12 @@ impl HistoryView {
                             }),
                         ))
                         .into_any_element();
+                    return pin(index, names);
                 }
                 let text = self.text(oid);
                 let date = Date::new(self.shown().time(row));
                 let shown_parts = date.shown_parts(date_above.as_ref());
                 date_above = Some(date.clone());
-                // 省いた位も幅は残し、縦に揃える
-                let day = date.day_parts.into_iter().zip(shown_parts);
-                let day = day.map(|(part, shown)| div().when(!shown, |this| this.invisible()).child(part));
                 base.child(
                     canvas(|_, _, _| (), move |bounds, _, window, _| paint_graph(&graph, false, bounds, window))
                         .flex_none()
@@ -627,13 +650,11 @@ impl HistoryView {
                         .child(text.author),
                 )
                 .child(
-                    div()
-                        .flex()
+                    render_day(&date, shown_parts)
                         .flex_none()
                         .w(px(DATE_WIDTH))
                         .opacity(opacity)
                         .text_color(gray)
-                        .children(day)
                         .child(div().ml_1().child(date.time)),
                 )
                 .into_any_element()
@@ -714,6 +735,12 @@ fn render_header() -> impl IntoElement {
         .child(column("Commit message").flex_1().min_w_0().child(divider()))
         .child(column("User ID").flex_none().w(px(AUTHOR_WIDTH)).child(divider()))
         .child(column("Date").flex_none().w(px(DATE_WIDTH)).child(divider()))
+}
+
+/// 年月日。省く位も幅は残し、縦に揃える。
+fn render_day(date: &Date, shown_parts: [bool; 3]) -> Div {
+    let parts = date.day_parts.iter().zip(shown_parts);
+    div().flex().children(parts.map(|(part, shown)| div().when(!shown, |this| this.invisible()).child(part.clone())))
 }
 
 /// 省いたコミットをまとめた行。縦の 3 点と、その右に数だけを出す。
