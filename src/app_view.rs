@@ -100,8 +100,8 @@ impl AppView {
         })
         .detach();
         match path {
-            Some(path) => this.add(&path, window, cx),
-            None => this.open_active(window, cx),
+            Some(path) => this.add(&path, cx),
+            None => this.open_active(cx),
         }
         cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active()
@@ -114,7 +114,7 @@ impl AppView {
         this
     }
 
-    fn add(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+    fn add(&mut self, path: &Path, cx: &mut Context<Self>) {
         self.error = None;
         match self.repos.add(path) {
             Ok(()) => {
@@ -128,7 +128,7 @@ impl AppView {
                 }
             }
         }
-        self.open_active(window, cx);
+        self.open_active(cx);
     }
 
     fn save(&mut self) {
@@ -139,34 +139,28 @@ impl AppView {
         }
     }
 
-    fn open_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_active(&mut self, cx: &mut Context<Self>) {
         // 新しい履歴を読み始める前に、前の履歴を手放す
         self.history = None;
-        let title = match self.repos.active_path() {
-            Some(path) => {
-                let (path, started, bench) = (path.to_owned(), self.started, self.bench.take());
-                let title = format!("{} - yalgi", folder_name(&path));
-                let history = cx.new(|cx| HistoryView::new(path, self.settings, started, bench, cx));
-                let changed = cx.observe(&history, |_, _, cx| cx.notify());
-                let settings = cx.subscribe(&history, |this, _, SettingsChanged(settings), cx| {
-                    this.settings = *settings;
-                    if let Some(file) = &this.settings_file
-                        && let Err(error) = this.settings.save(file)
-                    {
-                        this.error = Some(format!("Could not save settings: {error}").into());
-                    }
-                    cx.notify();
-                });
-                self.history = Some((history, [changed, settings]));
-                title
-            }
-            None => "yalgi".into(),
-        };
-        window.set_window_title(&title);
+        if let Some(path) = self.repos.active_path() {
+            let (path, started, bench) = (path.to_owned(), self.started, self.bench.take());
+            let history = cx.new(|cx| HistoryView::new(path, self.settings, started, bench, cx));
+            let changed = cx.observe(&history, |_, _, cx| cx.notify());
+            let settings = cx.subscribe(&history, |this, _, SettingsChanged(settings), cx| {
+                this.settings = *settings;
+                if let Some(file) = &this.settings_file
+                    && let Err(error) = this.settings.save(file)
+                {
+                    this.error = Some(format!("Could not save settings: {error}").into());
+                }
+                cx.notify();
+            });
+            self.history = Some((history, [changed, settings]));
+        }
         cx.notify();
     }
 
-    fn select(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+    fn select(&mut self, index: usize, cx: &mut Context<Self>) {
         self.adding = None;
         if self.repos.active == Some(index) {
             return cx.notify();
@@ -174,10 +168,10 @@ impl AppView {
         self.error = None;
         self.repos.active = Some(index);
         self.save();
-        self.open_active(window, cx);
+        self.open_active(cx);
     }
 
-    fn remove(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+    fn remove(&mut self, index: usize, cx: &mut Context<Self>) {
         let was_active = self.repos.active == Some(index);
         self.error = None;
         self.repos.remove(index);
@@ -186,7 +180,7 @@ impl AppView {
             adding.update(cx, |adding, cx| adding.set_added(self.repos.paths.clone(), cx));
         }
         if was_active {
-            self.open_active(window, cx);
+            self.open_active(cx);
         }
         cx.notify();
     }
@@ -205,8 +199,8 @@ impl AppView {
             .or((!workspaces.items.is_empty()).then_some(0));
         let (workspaces, added) = (self.workspaces.clone(), self.repos.paths.clone());
         let view = cx.new(|cx| AddView::new(workspaces, selected, added, window, cx));
-        let subscription = cx.subscribe_in(&view, window, |this, _, event, window, cx| match event {
-            AddEvent::Picked(path) => this.add(path, window, cx),
+        let subscription = cx.subscribe_in(&view, window, |this, _, event, _, cx| match event {
+            AddEvent::Picked(path) => this.add(path, cx),
             AddEvent::Closed => {
                 this.adding = None;
                 cx.notify();
@@ -237,7 +231,7 @@ impl AppView {
             .when(active, |this| this.bg(rgb(0x2a2d33)))
             .hover(|this| this.bg(rgb(0x2a2d33)))
             .cursor_pointer()
-            .on_click(cx.listener(move |this, _, window, cx| this.select(index, window, cx)))
+            .on_click(cx.listener(move |this, _, _, cx| this.select(index, cx)))
             .child(
                 div()
                     .flex()
@@ -266,9 +260,9 @@ impl AppView {
                     .invisible()
                     .group_hover("repo", |this| this.visible())
                     .hover(|this| this.bg(rgb(0x444954)))
-                    .on_click(cx.listener(move |this, _, window, cx| {
+                    .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
-                        this.remove(index, window, cx);
+                        this.remove(index, cx);
                     }))
                     .child("×"),
             )
