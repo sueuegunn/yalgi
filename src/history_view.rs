@@ -10,13 +10,13 @@ use futures::{StreamExt as _, channel::mpsc};
 use git2::{Oid, Repository};
 use gpui::{
     AnyElement, App, Context, DispatchPhase, Div, EventEmitter, FocusHandle, KeyDownEvent, ScrollDelta, ScrollEvent,
-    SharedString, TextStyle, UniformListScrollHandle, Window, canvas, div, point, prelude::*, px, rgb, rgba,
-    uniform_list,
+    SharedString, UniformListScrollHandle, Window, canvas, div, point, prelude::*, px, rgb, rgba, uniform_list,
 };
 
 use crate::{
     app_view::SIDEBAR_WIDTH,
     date::Date,
+    fonts,
     graph::{self, Highlight, RowGraph},
     graph_paint::{BACKGROUND, DIM_OPACITY, GRAPH_WIDTH, lane_center, lane_color, paint_graph, paint_lines},
     history::{self, Branch, Event, History, Refs},
@@ -288,7 +288,7 @@ impl HistoryView {
     fn wrap_names(&mut self, cx: &App) -> HashMap<Oid, Vec<usize>> {
         let max = if self.names_width > 0. { self.names_width } else { f32::INFINITY };
         let text_system = cx.text_system();
-        let font = text_system.resolve_font(&TextStyle::default().font());
+        let font = text_system.resolve_font(&fonts::ui());
         let char_widths = &mut self.char_widths;
         let mut measure = |name: &String| {
             let text: f32 = name
@@ -744,7 +744,7 @@ impl HistoryView {
                         .w(px(DATE_WIDTH))
                         .opacity(opacity)
                         .text_color(gray)
-                        .child(div().ml_1().child(date.time)),
+                        .child(div().ml_2().child(date.time)),
                 )
                 .into_any_element()
             })
@@ -829,7 +829,10 @@ fn render_header() -> impl IntoElement {
 /// 年月日。省く位も幅は残し、縦に揃える。
 fn render_day(date: &Date, shown_parts: [bool; 3]) -> Div {
     let parts = date.day_parts.iter().zip(shown_parts);
-    div().flex().children(parts.map(|(part, shown)| div().when(!shown, |this| this.invisible()).child(part.clone())))
+    div()
+        .flex()
+        .font_family(fonts::MONOSPACE)
+        .children(parts.map(|(part, shown)| div().when(!shown, |this| this.invisible()).child(part.clone())))
 }
 
 /// 省いたコミットをまとめた行のグラフ。縦の 3 点と、その右に数だけを出す。`named` は、右に名前が並ぶ行か。

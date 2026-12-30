@@ -3,6 +3,7 @@
 mod add_view;
 mod app_view;
 mod date;
+mod fonts;
 mod graph;
 mod graph_paint;
 mod history;

@@ -13,6 +13,7 @@ use gpui::{
 
 use crate::{
     add_view::{AddEvent, AddView},
+    fonts,
     history_view::{BRANCH_COLOR, HistoryView, SettingsChanged},
     repo_list::RepoList,
     settings::Settings,
@@ -363,6 +364,7 @@ impl Render for AppView {
             .size_full()
             .bg(rgb(0x1e2025))
             .text_color(rgb(0xe3e5e8))
+            .font(fonts::ui())
             .text_sm()
             .child(self.render_sidebar(cx))
             .child(div().flex_1().min_w_0().h_full().child(content))
