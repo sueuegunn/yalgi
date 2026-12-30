@@ -345,7 +345,8 @@ impl HistoryView {
         let mut lines = std::mem::take(&mut self.lines);
         let shown = self.shown();
         lines.extend(shown.len(), |row| match self.name_ends.get(&shown.oid(row)) {
-            Some(ends) if !self.is_gap(row) => ends.len(),
+            // 最後の名前の行は、すぐ下の省略した行と 1 行にまとめる
+            Some(ends) if !self.is_gap(row) => ends.len() - usize::from(self.is_gap(row + 1)),
             _ => 0,
         });
         self.lines = lines;
@@ -507,6 +508,19 @@ impl HistoryView {
         self.overview.skipped.get(row).is_some_and(|count| *count > 0)
     }
 
+    /// 画面の行に並べる名前の、コミットと、折り返しの何番目か
+    fn names_at(&self, line: Line) -> Option<(Oid, usize)> {
+        match line {
+            Line::Names { row, index } => Some((self.shown().oid(row), index)),
+            // 省略した行には、すぐ上のコミットの最後の名前の行をまとめてある
+            Line::Commit(row) if self.is_gap(row) => {
+                let oid = self.shown().oid(row - 1);
+                self.name_ends.get(&oid).map(|ends| (oid, ends.len() - 1))
+            }
+            Line::Commit(_) => None,
+        }
+    }
+
     fn text(&mut self, oid: Oid) -> RowText {
         if let Some(text) = self.texts.get(&oid) {
             return text.clone();
@@ -566,10 +580,13 @@ impl HistoryView {
                 let line = self.lines.at(index);
                 let row = line.row();
                 let graph = graphs[row - first].clone();
-                if let Some(count) = self.overview.skipped.get(row).copied().filter(|count| *count > 0) {
-                    return pin(index, render_gap(graph, count).into_any_element());
+                let names = self.names_at(line);
+                let gap = self.is_gap(row).then(|| self.overview.skipped[row]);
+                if let (Some(count), None) = (gap, names) {
+                    let row = div().flex().items_center().w_full().h(px(ROW_HEIGHT)).px(px(ROW_PADDING));
+                    return pin(index, row.child(render_gap(graph, count, false)).into_any_element());
                 }
-                let oid = self.shown().oid(row);
+                let oid = names.map_or_else(|| self.shown().oid(row), |(oid, _)| oid);
                 let selected = self.selected == Some(oid);
                 let opacity = if graph.dim_node { DIM_OPACITY } else { 1. };
                 let base = div()
@@ -588,21 +605,26 @@ impl HistoryView {
                         this.jump = None;
                         cx.notify();
                     }));
-                if let Line::Names { index: nth, .. } = line {
+                if let Some((_, nth)) = names {
                     let ends = &self.name_ends[&oid];
                     let start = if nth == 0 { 0 } else { ends[nth - 1] };
                     let names = self.history.refs.labels[&oid][start..ends[nth]].to_vec();
-                    let lanes = graph.below();
-                    let names = base
-                        .child(
+                    let graph = match gap {
+                        Some(count) => render_gap(graph, count, true).into_any_element(),
+                        None => {
+                            let lanes = graph.below();
                             canvas(
                                 |_, _, _| (),
                                 move |bounds, _, window, _| paint_lines(&lanes, &graph.dim_below, bounds, window),
                             )
                             .flex_none()
                             .w(px(GRAPH_WIDTH))
-                            .h_full(),
-                        )
+                            .h_full()
+                            .into_any_element()
+                        }
+                    };
+                    let names = base
+                        .child(graph)
                         .child(div().flex().flex_1().min_w_0().gap(px(NAME_GAP)).opacity(opacity).children(
                             names.into_iter().enumerate().map(|(index, name)| {
                                 let active = self.branch() == Some(&*name);
@@ -743,42 +765,42 @@ fn render_day(date: &Date, shown_parts: [bool; 3]) -> Div {
     div().flex().children(parts.map(|(part, shown)| div().when(!shown, |this| this.invisible()).child(part.clone())))
 }
 
-/// 省いたコミットをまとめた行。縦の 3 点と、その右に数だけを出す。
-fn render_gap(graph: RowGraph, count: u32) -> impl IntoElement {
-    // 幅に収まらない列なら、グラフの右に出す
+/// 省いたコミットをまとめた行のグラフ。縦の 3 点と、その右に数だけを出す。`named` は、右に名前が並ぶ行か。
+fn render_gap(graph: RowGraph, count: u32, named: bool) -> impl IntoElement {
     let color = lane_color(graph.node, graph.dim_node);
-    let (left, label) = match lane_center(graph.node) {
-        Some(center) => (center + 3., count.to_string()),
-        None => (GRAPH_WIDTH, format!("⋮ {count}")),
-    };
-    div().flex().items_center().w_full().h(px(ROW_HEIGHT)).px_2().child(
-        div()
-            .relative()
-            .flex()
-            .flex_none()
-            .items_center()
-            .w(px(GRAPH_WIDTH))
-            .h_full()
-            .child(
-                canvas(|_, _, _| (), move |bounds, _, window, _| paint_graph(&graph, true, bounds, window))
-                    .absolute()
-                    .size_full(),
-            )
-            .child(
-                // 全体の背景と同じ色なので、線に重なったところだけ、線が薄く透けて見える
-                div()
-                    .absolute()
-                    .left(px(left))
-                    .px(px(3.))
-                    .rounded_full()
-                    .bg(rgba(0x1e2025c8))
-                    .text_xs()
-                    .line_height(px(14.))
-                    .whitespace_nowrap()
-                    .text_color(color)
-                    .child(label),
-            ),
-    )
+    let center = lane_center(graph.node);
+    let label = if center.is_some() { count.to_string() } else { format!("⋮ {count}") };
+    div()
+        .relative()
+        .flex()
+        .flex_none()
+        .items_center()
+        .w(px(GRAPH_WIDTH))
+        .h_full()
+        .child(
+            canvas(|_, _, _| (), move |bounds, _, window, _| paint_graph(&graph, true, bounds, window))
+                .absolute()
+                .size_full(),
+        )
+        .child(
+            // 全体の背景と同じ色なので、線に重なったところだけ、線が薄く透けて見える
+            div()
+                .absolute()
+                .map(|this| match center {
+                    Some(center) => this.left(px(center + 3.)),
+                    // 幅に収まらない列なら、グラフの右に出す。名前と重なるときは、グラフの右端に収める
+                    None if named => this.right_0(),
+                    None => this.left(px(GRAPH_WIDTH)),
+                })
+                .px(px(3.))
+                .rounded_full()
+                .bg(rgba(0x1e2025c8))
+                .text_xs()
+                .line_height(px(14.))
+                .whitespace_nowrap()
+                .text_color(color)
+                .child(label),
+        )
 }
 
 impl Render for HistoryView {
