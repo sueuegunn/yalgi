@@ -9,8 +9,9 @@ use std::{
 use futures::{StreamExt as _, channel::mpsc};
 use git2::{Oid, Repository};
 use gpui::{
-    AnyElement, App, Context, DispatchPhase, Div, EventEmitter, FocusHandle, KeyDownEvent, ScrollDelta, ScrollEvent,
-    SharedString, UniformListScrollHandle, Window, canvas, div, point, prelude::*, px, rgb, rgba, uniform_list,
+    AnyElement, App, Context, DispatchPhase, Div, EventEmitter, FocusHandle, KeyDownEvent, MouseExitEvent,
+    MouseMoveEvent, ScrollDelta, ScrollEvent, SharedString, UniformListScrollHandle, Window, canvas, div, point,
+    prelude::*, px, rgb, rgba, uniform_list,
 };
 
 use crate::{
@@ -97,6 +98,8 @@ pub struct HistoryView {
     scroll: UniformListScrollHandle,
     /// 一覧に欠けずに収まる行の数
     visible_lines: usize,
+    /// マウスが、一覧の見えている範囲の何行目にあるか
+    mouse_line: Option<usize>,
     /// まだ 1 行に満たない、スクロールの端数
     scroll_rest: f32,
     focus: FocusHandle,
@@ -159,6 +162,7 @@ impl HistoryView {
             texts: HashMap::new(),
             scroll: UniformListScrollHandle::new(),
             visible_lines: 0,
+            mouse_line: None,
             scroll_rest: 0.,
             focus: cx.focus_handle(),
             started,
@@ -390,6 +394,13 @@ impl HistoryView {
         cx.notify();
     }
 
+    fn set_mouse_line(&mut self, line: Option<usize>, cx: &mut Context<Self>) {
+        if self.mouse_line != line {
+            self.mouse_line = line;
+            cx.notify();
+        }
+    }
+
     /// 行を入れ替えても、いま見ているコミットが同じ位置に残るようにする。
     fn change_rows(&mut self, change: impl FnOnce(&mut Self)) {
         let top = self.top_line();
@@ -577,6 +588,12 @@ impl HistoryView {
         self.overview.skipped.get(row).is_some_and(|count| *count > 0)
     }
 
+    /// 画面の行が属するコミットの行。省略した行は、すぐ上のコミットに属する
+    fn owner(&self, line: Line) -> usize {
+        let row = line.row();
+        row - usize::from(self.is_gap(row))
+    }
+
     /// 画面の行に並べる名前の、コミットと、折り返しの何番目か
     fn names_at(&self, line: Line) -> Option<(Oid, usize)> {
         match line {
@@ -606,8 +623,9 @@ impl HistoryView {
         text
     }
 
-    fn render_rows(&mut self, range: Range<usize>, _: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn render_rows(&mut self, range: Range<usize>, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let gray = rgb(0xa0a4ab);
+        let scale = window.scale_factor();
         // 最後に足した空の行
         let blank = range.end > self.lines.len();
         let range = range.start..range.end.min(self.lines.len());
@@ -642,6 +660,12 @@ impl HistoryView {
                 .into_any_element(),
             _ => line,
         };
+        let hovered = self
+            .mouse_line
+            .filter(|_| window.is_window_hovered())
+            .map(|line| self.top_line() + line)
+            .filter(|line| *line < self.lines.len())
+            .map(|line| self.owner(self.lines.at(line)));
         let highlight = self.branch.as_ref().map(|(_, highlight)| highlight);
         let graphs = graph::rows(&self.shown().chunks, first..self.lines.at(range.end - 1).row() + 1, highlight);
         range
@@ -651,11 +675,8 @@ impl HistoryView {
                 let graph = graphs[row - first].clone();
                 let names = self.names_at(line);
                 let gap = self.is_gap(row).then(|| self.overview.skipped[row]);
-                if let (Some(count), None) = (gap, names) {
-                    let row = div().flex().items_center().w_full().h(px(ROW_HEIGHT)).px(px(ROW_PADDING));
-                    return pin(index, row.child(render_gap(graph, count, false)).into_any_element());
-                }
-                let oid = names.map_or_else(|| self.shown().oid(row), |(oid, _)| oid);
+                let owner = self.owner(line);
+                let oid = self.shown().oid(owner);
                 let selected = self.selected == Some(oid);
                 let opacity = if graph.dim_node { DIM_OPACITY } else { 1. };
                 let base = div()
@@ -668,12 +689,15 @@ impl HistoryView {
                     .gap(px(ROW_GAP))
                     .whitespace_nowrap()
                     .when(selected, |this| this.bg(rgb(0x2f4a6d)))
-                    .when(!selected, |this| this.hover(|this| this.bg(rgb(0x2a2d33))))
+                    .when(!selected && hovered == Some(owner), |this| this.bg(rgb(0x2a2d33)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.selected = Some(oid);
                         this.jump = None;
                         cx.notify();
                     }));
+                if let (Some(count), None) = (gap, names) {
+                    return pin(index, base.child(render_gap(graph, count, false)).into_any_element());
+                }
                 if let Some((_, nth)) = names {
                     let ends = &self.name_ends[&oid];
                     let start = if nth == 0 { 0 } else { ends[nth - 1] };
@@ -707,46 +731,54 @@ impl HistoryView {
                 let date = Date::new(self.shown().time(row));
                 let shown_parts = date.shown_parts(date_above.as_ref());
                 date_above = Some(date.clone());
-                base.child(
-                    canvas(|_, _, _| (), move |bounds, _, window, _| paint_graph(&graph, false, bounds, window))
-                        .flex_none()
-                        .w(px(GRAPH_WIDTH))
-                        .h_full(),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_1()
-                        .min_w_0()
-                        .items_center()
-                        .gap(px(NAME_GAP))
-                        .opacity(opacity)
-                        .children(names)
-                        .when(hidden > 0, |this| {
-                            this.child(
-                                div().flex_none().text_size(px(NAME_SIZE)).text_color(gray).child(format!("+{hidden}")),
-                            )
-                        })
-                        .child(div().flex_1().min_w_0().truncate().child(text.summary)),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .w(px(AUTHOR_WIDTH))
-                        .truncate()
-                        .opacity(opacity)
-                        .text_color(gray)
-                        .child(text.author),
-                )
-                .child(
-                    render_day(&date, shown_parts)
-                        .flex_none()
-                        .w(px(DATE_WIDTH))
-                        .opacity(opacity)
-                        .text_color(gray)
-                        .child(div().ml_2().child(date.time)),
-                )
-                .into_any_element()
+                // 枠線にすると、グラフの縦の線がそこで切れる。先に描いて、グラフを上に重ねる
+                let separator = div().absolute().top_0().left_0().w_full().h(px(1. / scale)).bg(rgb(0x191b1f));
+                base.relative()
+                    .child(separator)
+                    .child(
+                        canvas(|_, _, _| (), move |bounds, _, window, _| paint_graph(&graph, false, bounds, window))
+                            .flex_none()
+                            .w(px(GRAPH_WIDTH))
+                            .h_full(),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_1()
+                            .min_w_0()
+                            .items_center()
+                            .gap(px(NAME_GAP))
+                            .opacity(opacity)
+                            .children(names)
+                            .when(hidden > 0, |this| {
+                                this.child(
+                                    div()
+                                        .flex_none()
+                                        .text_size(px(NAME_SIZE))
+                                        .text_color(gray)
+                                        .child(format!("+{hidden}")),
+                                )
+                            })
+                            .child(div().flex_1().min_w_0().truncate().child(text.summary)),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(AUTHOR_WIDTH))
+                            .truncate()
+                            .opacity(opacity)
+                            .text_color(gray)
+                            .child(text.author),
+                    )
+                    .child(
+                        render_day(&date, shown_parts)
+                            .flex_none()
+                            .w(px(DATE_WIDTH))
+                            .opacity(opacity)
+                            .text_color(gray)
+                            .child(div().ml_2().child(date.time)),
+                    )
+                    .into_any_element()
             })
             .chain(blank)
             .collect()
@@ -885,14 +917,29 @@ impl Render for HistoryView {
         let list =
             uniform_list("history", count, cx.processor(Self::render_rows)).track_scroll(&self.scroll).size_full();
         let view = cx.entity();
-        // 一覧が 1px 単位で動かす前に受け取り、行の単位で動かす
+        let (scrolled, moved) = (view.clone(), view.clone());
+        // 一覧が 1px 単位で動かす前に受け取り、行の単位で動かす。
+        // マウスの位置もここで受け取る。行ごとのホバーでは、コミットの行をまとめて光らせられない
         let scroll_area = canvas(
             |_, _, _| (),
             move |bounds, _, window, _| {
                 window.on_mouse_event(move |event: &ScrollEvent, phase, _, cx| {
                     if phase == DispatchPhase::Capture && bounds.contains(&event.position) {
                         cx.stop_propagation();
-                        view.update(cx, |this, cx| this.on_scroll(event.delta, cx));
+                        scrolled.update(cx, |this, cx| this.on_scroll(event.delta, cx));
+                    }
+                });
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Capture {
+                        let line = bounds
+                            .contains(&event.position)
+                            .then(|| ((event.position.y - bounds.top()) / px(ROW_HEIGHT)) as usize);
+                        moved.update(cx, |this, cx| this.set_mouse_line(line, cx));
+                    }
+                });
+                window.on_mouse_event(move |_: &MouseExitEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Capture {
+                        view.update(cx, |this, cx| this.set_mouse_line(None, cx));
                     }
                 });
             },
