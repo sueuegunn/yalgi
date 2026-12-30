@@ -13,7 +13,7 @@ use gpui::{
 
 use crate::{
     add_view::{AddEvent, AddView},
-    history_view::{BRANCH_COLOR, HistoryView, ModeChanged},
+    history_view::{BRANCH_COLOR, HistoryView, SettingsChanged},
     repo_list::RepoList,
     settings::Settings,
     workspace::{Workspaces, folder_name},
@@ -146,10 +146,10 @@ impl AppView {
             Some(path) => {
                 let (path, started, bench) = (path.to_owned(), self.started, self.bench.take());
                 let title = format!("{} - yalgi", folder_name(&path));
-                let history = cx.new(|cx| HistoryView::new(path, self.settings.view, started, bench, cx));
+                let history = cx.new(|cx| HistoryView::new(path, self.settings, started, bench, cx));
                 let changed = cx.observe(&history, |_, _, cx| cx.notify());
-                let mode = cx.subscribe(&history, |this, _, ModeChanged(mode), cx| {
-                    this.settings.view = *mode;
+                let settings = cx.subscribe(&history, |this, _, SettingsChanged(settings), cx| {
+                    this.settings = *settings;
                     if let Some(file) = &this.settings_file
                         && let Err(error) = this.settings.save(file)
                     {
@@ -157,7 +157,7 @@ impl AppView {
                     }
                     cx.notify();
                 });
-                self.history = Some((history, [changed, mode]));
+                self.history = Some((history, [changed, settings]));
                 title
             }
             None => "yalgi".into(),

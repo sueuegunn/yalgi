@@ -22,7 +22,7 @@ use crate::{
     history::{self, Branch, Event, History, Refs},
     lines::{self, Line, Lines},
     overview::Overview,
-    settings::ViewMode,
+    settings::{Settings, ViewMode},
 };
 
 const ROW_HEIGHT: f32 = 24.;
@@ -79,7 +79,7 @@ pub struct HistoryView {
     refreshing: bool,
     repo: Option<Repository>,
     history: History,
-    mode: ViewMode,
+    settings: Settings,
     /// 概略モードで並べる行。読み込みが終わるまでと、通常モードの間は空
     overview: Overview,
     lines: Lines,
@@ -105,14 +105,14 @@ pub struct HistoryView {
 }
 
 /// 表示の切り替え
-pub struct ModeChanged(pub ViewMode);
+pub struct SettingsChanged(pub Settings);
 
-impl EventEmitter<ModeChanged> for HistoryView {}
+impl EventEmitter<SettingsChanged> for HistoryView {}
 
 impl HistoryView {
     pub fn new(
         path: PathBuf,
-        mode: ViewMode,
+        settings: Settings,
         started: Instant,
         bench: Option<PathBuf>,
         cx: &mut Context<Self>,
@@ -146,7 +146,7 @@ impl HistoryView {
             refreshing: false,
             repo,
             history: History::default(),
-            mode,
+            settings,
             overview: Overview::default(),
             lines: Lines::default(),
             names_width: 0.,
@@ -187,7 +187,7 @@ impl HistoryView {
             Event::Replace(chunks) => self.change_rows(|this| this.history.chunks = chunks),
             Event::Finished => {
                 self.state = LoadState::Finished;
-                if self.mode == ViewMode::Overview {
+                if self.settings.view == ViewMode::Overview {
                     self.change_rows(Self::update_overview);
                 } else {
                     // 読み込み中に選んだブランチは、途中までしか調べていない
@@ -256,29 +256,31 @@ impl HistoryView {
 
     /// いま並べている行
     fn shown(&self) -> &History {
-        match self.mode {
+        match self.settings.view {
             ViewMode::Full => &self.history,
             ViewMode::Overview => &self.overview.rows,
         }
     }
 
     fn update_overview(&mut self) {
-        self.overview = match (self.mode, &self.state) {
+        self.overview = match (self.settings.view, &self.state) {
             // 分岐元かどうかは、すべての子が揃うまで決まらない
             (ViewMode::Full, _) | (_, LoadState::Loading) => Overview::default(),
             (ViewMode::Overview, _) => Overview::new(&self.history, &self.history.refs.labels),
         };
     }
 
-    fn set_mode(&mut self, mode: ViewMode, cx: &mut Context<Self>) {
-        if self.mode == mode {
+    fn set_settings(&mut self, settings: Settings, cx: &mut Context<Self>) {
+        if self.settings == settings {
             return;
         }
         self.change_rows(|this| {
-            this.mode = mode;
-            this.update_overview();
+            let view = std::mem::replace(&mut this.settings, settings).view;
+            if view != settings.view {
+                this.update_overview();
+            }
         });
-        cx.emit(ModeChanged(mode));
+        cx.emit(SettingsChanged(settings));
         cx.notify();
     }
 
@@ -305,7 +307,10 @@ impl HistoryView {
     fn fit_names(&mut self, window: &Window, cx: &App) {
         let list_width = f32::from(window.viewport_size().width) - SIDEBAR_WIDTH;
         // 上端に固定する年月日と重ならないように、日時の列の手前で折り返す
-        let width = (list_width - GRAPH_WIDTH - DATE_WIDTH - ROW_PADDING * 2. - ROW_GAP * 2.).max(1.);
+        let row = list_width - GRAPH_WIDTH - DATE_WIDTH - ROW_PADDING * 2. - ROW_GAP * 2.;
+        // コミットメッセージと並べるときは、メッセージの列の半分まで使う
+        let width = if self.settings.names_row { row } else { (row - AUTHOR_WIDTH - ROW_GAP) / 2. };
+        let width = width.max(1.);
         if self.names_width == width {
             return;
         }
@@ -346,7 +351,9 @@ impl HistoryView {
         let shown = self.shown();
         lines.extend(shown.len(), |row| match self.name_ends.get(&shown.oid(row)) {
             // 最後の名前の行は、すぐ下の省略した行と 1 行にまとめる
-            Some(ends) if !self.is_gap(row) => ends.len() - usize::from(self.is_gap(row + 1)),
+            Some(ends) if self.settings.names_row && !self.is_gap(row) => {
+                ends.len() - usize::from(self.is_gap(row + 1))
+            }
             _ => 0,
         });
         self.lines = lines;
@@ -416,6 +423,66 @@ impl HistoryView {
     }
 
     /// どちらか一方だけを選べる、表示の切り替え
+    /// ブランチ名やタグ名に 1 行を使うかどうかのチェックボックス
+    fn render_names_row(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let checked = self.settings.names_row;
+        div()
+            .id("names-row")
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(6.))
+            .px_2()
+            .cursor_pointer()
+            .text_color(rgb(0xa0a4ab))
+            .hover(|this| this.text_color(rgb(0xe3e5e8)))
+            .on_click(cx.listener(|this, _, _, cx| {
+                let names_row = !this.settings.names_row;
+                this.set_settings(Settings { names_row, ..this.settings }, cx)
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(14.))
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(rgb(0x5a5f69))
+                    .when(checked, |this| this.bg(rgb(0x2f6f9f)).text_color(rgb(0xffffff)).child("✓")),
+            )
+            .child("Branches below")
+    }
+
+    /// `range` 番目の名前。押すと、その名前を目立たせる。
+    fn render_names(&self, oid: Oid, range: Range<usize>, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let names = self.history.refs.labels[&oid][range].iter().cloned().enumerate();
+        names
+            .map(|(index, name)| {
+                let active = self.branch() == Some(&*name);
+                let label = name.clone();
+                // 1 つで幅を超える名前だけは、末尾を省略する
+                div()
+                    .id(index)
+                    .flex_none()
+                    .max_w(px(self.names_width))
+                    .truncate()
+                    .px(px(NAME_PADDING))
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .when(active, |this| this.bg(rgb(BRANCH_COLOR)).text_color(rgb(0x17191d)))
+                    .when(!active, |this| this.bg(rgb(0x3b5a3f)).hover(|this| this.bg(rgb(0x4d7553))))
+                    .text_size(px(NAME_SIZE))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.toggle_branch(&name, cx);
+                    }))
+                    .child(label)
+                    .into_any_element()
+            })
+            .collect()
+    }
+
     fn render_modes(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let modes = [("default", ViewMode::Full), ("abstract", ViewMode::Overview)];
         div()
@@ -428,7 +495,7 @@ impl HistoryView {
             .border_color(rgb(0x3a3e46))
             .bg(rgb(BACKGROUND))
             .children(modes.map(|(label, mode)| {
-                let active = self.mode == mode;
+                let active = self.settings.view == mode;
                 div()
                     .id(label)
                     .flex()
@@ -438,7 +505,9 @@ impl HistoryView {
                     .cursor_pointer()
                     .when(active, |this| this.bg(rgb(0x2f4a6d)))
                     .when(!active, |this| this.text_color(rgb(0xa0a4ab)).hover(|this| this.bg(rgb(0x2a2d33))))
-                    .on_click(cx.listener(move |this, _, _, cx| this.set_mode(mode, cx)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_settings(Settings { view: mode, ..this.settings }, cx)
+                    }))
                     .child(label)
             }))
     }
@@ -513,7 +582,7 @@ impl HistoryView {
         match line {
             Line::Names { row, index } => Some((self.shown().oid(row), index)),
             // 省略した行には、すぐ上のコミットの最後の名前の行をまとめてある
-            Line::Commit(row) if self.is_gap(row) => {
+            Line::Commit(row) if self.settings.names_row && self.is_gap(row) => {
                 let oid = self.shown().oid(row - 1);
                 self.name_ends.get(&oid).map(|ends| (oid, ends.len() - 1))
             }
@@ -608,7 +677,7 @@ impl HistoryView {
                 if let Some((_, nth)) = names {
                     let ends = &self.name_ends[&oid];
                     let start = if nth == 0 { 0 } else { ends[nth - 1] };
-                    let names = self.history.refs.labels[&oid][start..ends[nth]].to_vec();
+                    let names = self.render_names(oid, start..ends[nth], cx);
                     let graph = match gap {
                         Some(count) => render_gap(graph, count, true).into_any_element(),
                         None => {
@@ -625,32 +694,15 @@ impl HistoryView {
                     };
                     let names = base
                         .child(graph)
-                        .child(div().flex().flex_1().min_w_0().gap(px(NAME_GAP)).opacity(opacity).children(
-                            names.into_iter().enumerate().map(|(index, name)| {
-                                let active = self.branch() == Some(&*name);
-                                let label = name.clone();
-                                // 1 つで幅を超える名前だけは、末尾を省略する
-                                div()
-                                    .id(index)
-                                    .flex_none()
-                                    .max_w_full()
-                                    .truncate()
-                                    .px(px(NAME_PADDING))
-                                    .rounded_sm()
-                                    .cursor_pointer()
-                                    .when(active, |this| this.bg(rgb(BRANCH_COLOR)).text_color(rgb(0x17191d)))
-                                    .when(!active, |this| this.bg(rgb(0x3b5a3f)).hover(|this| this.bg(rgb(0x4d7553))))
-                                    .text_size(px(NAME_SIZE))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.toggle_branch(&name, cx);
-                                    }))
-                                    .child(label)
-                            }),
-                        ))
+                        .child(div().flex().flex_1().min_w_0().gap(px(NAME_GAP)).opacity(opacity).children(names))
                         .into_any_element();
                     return pin(index, names);
                 }
+                // 名前に 1 行を使わないときは、メッセージの前に並べ、入りきらないぶんは数だけ出す
+                let ends = self.name_ends.get(&oid).filter(|_| !self.settings.names_row);
+                let shown = ends.map_or(0, |ends| ends[0]);
+                let hidden = ends.map_or(0, |_| self.history.refs.labels[&oid].len() - shown);
+                let names = if shown > 0 { self.render_names(oid, 0..shown, cx) } else { Vec::new() };
                 let text = self.text(oid);
                 let date = Date::new(self.shown().time(row));
                 let shown_parts = date.shown_parts(date_above.as_ref());
@@ -661,7 +713,22 @@ impl HistoryView {
                         .w(px(GRAPH_WIDTH))
                         .h_full(),
                 )
-                .child(div().flex_1().min_w_0().truncate().opacity(opacity).child(text.summary))
+                .child(
+                    div()
+                        .flex()
+                        .flex_1()
+                        .min_w_0()
+                        .items_center()
+                        .gap(px(NAME_GAP))
+                        .opacity(opacity)
+                        .children(names)
+                        .when(hidden > 0, |this| {
+                            this.child(
+                                div().flex_none().text_size(px(NAME_SIZE)).text_color(gray).child(format!("+{hidden}")),
+                            )
+                        })
+                        .child(div().flex_1().min_w_0().truncate().child(text.summary)),
+                )
                 .child(
                     div()
                         .flex_none()
@@ -856,6 +923,7 @@ impl Render for HistoryView {
                     .bg(rgb(0x17191d))
                     .text_xs()
                     .child(div().flex_1().min_w_0().truncate().child(self.status()))
+                    .child(self.render_names_row(cx))
                     .child(self.render_modes(cx)),
             )
     }

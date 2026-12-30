@@ -13,9 +13,17 @@ pub enum ViewMode {
     Overview,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Settings {
     pub view: ViewMode,
+    /// ブランチ名やタグ名を、コミットメッセージとは別の行に並べるか
+    pub names_row: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self { view: ViewMode::default(), names_row: true }
+    }
 }
 
 impl Settings {
@@ -33,14 +41,17 @@ impl Settings {
             ViewMode::Full => "full",
             ViewMode::Overview => "overview",
         };
-        format!("view={view}\n")
+        let names_row = if self.names_row { "on" } else { "off" };
+        format!("view={view}\nnames_row={names_row}\n")
     }
 
     fn parse(text: &str) -> Self {
         let mut settings = Self::default();
         for line in text.lines() {
-            if line == "view=overview" {
-                settings.view = ViewMode::Overview;
+            match line {
+                "view=overview" => settings.view = ViewMode::Overview,
+                "names_row=off" => settings.names_row = false,
+                _ => {}
             }
         }
         settings
@@ -53,10 +64,10 @@ mod tests {
 
     #[test]
     fn survives_saving() {
-        for view in [ViewMode::Full, ViewMode::Overview] {
-            let settings = Settings { view };
+        for (view, names_row) in [(ViewMode::Full, true), (ViewMode::Overview, false)] {
+            let settings = Settings { view, names_row };
             assert_eq!(Settings::parse(&settings.format()), settings);
         }
-        assert_eq!(Settings::parse("unknown=1\nview=other\n"), Settings::default());
+        assert_eq!(Settings::parse("unknown=1\nview=other\nnames_row=other\n"), Settings::default());
     }
 }
