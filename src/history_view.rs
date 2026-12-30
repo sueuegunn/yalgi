@@ -460,10 +460,10 @@ impl HistoryView {
     /// 読み込みの途中と失敗だけを知らせる。
     fn status(&self) -> String {
         match &self.state {
-            LoadState::Loading if self.jump.is_some() => "読み込み中…（届きしだい移動します）".into(),
-            LoadState::Loading => "読み込み中…".into(),
+            LoadState::Loading if self.jump.is_some() => "Loading… (will jump when ready)".into(),
+            LoadState::Loading => "Loading…".into(),
             LoadState::Finished => String::new(),
-            LoadState::Failed(error) => format!("読み込みに失敗しました: {error}（途中まで表示）"),
+            LoadState::Failed(error) => format!("Failed to load: {error} (showing partial history)"),
         }
     }
 
@@ -474,7 +474,7 @@ impl HistoryView {
         let info = self.repo.as_ref().and_then(|repo| history::commit_info(repo, oid).ok());
         let text = match info {
             Some(info) => RowText { summary: info.summary.into(), author: info.author.into() },
-            None => RowText { summary: "(読み込めないコミット)".into(), author: "".into() },
+            None => RowText { summary: "(unreadable commit)".into(), author: "".into() },
         };
         if self.texts.len() >= INFO_CACHE_LIMIT {
             self.texts.clear();
@@ -628,7 +628,7 @@ impl HistoryView {
             ms(frames[FRAMES - 1]),
         );
         if let Err(error) = std::fs::write(&bench.output, report) {
-            self.state = LoadState::Failed(format!("計測結果を書けませんでした: {error}"));
+            self.state = LoadState::Failed(format!("could not write the benchmark result: {error}"));
         }
     }
 }
@@ -650,10 +650,10 @@ fn render_header() -> impl IntoElement {
         .border_color(rgb(0x3a3e46))
         .text_xs()
         .text_color(rgb(0xa0a4ab))
-        .child(column("グラフ").flex_none().w(px(GRAPH_WIDTH)))
-        .child(column("コミット").flex_1().min_w_0().child(divider()))
-        .child(column("作者").flex_none().w(px(AUTHOR_WIDTH)).child(divider()))
-        .child(column("日時").flex_none().w(px(DATE_WIDTH)).child(divider()))
+        .child(column("Graph tree").flex_none().w(px(GRAPH_WIDTH)))
+        .child(column("Commit message").flex_1().min_w_0().child(divider()))
+        .child(column("User ID").flex_none().w(px(AUTHOR_WIDTH)).child(divider()))
+        .child(column("Date").flex_none().w(px(DATE_WIDTH)).child(divider()))
 }
 
 /// 省いたコミットをまとめた行。縦の 3 点と、その右に数だけを出す。

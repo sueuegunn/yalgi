@@ -189,7 +189,7 @@ fn read_header(odb: &Odb, shallow: &HashSet<Oid>, oid: Oid) -> Result<Option<Hea
         Err(error) => return Err(error),
     };
     if object.kind() != ObjectType::Commit {
-        return Err(git2::Error::from_str(&format!("{oid} はコミットではありません")));
+        return Err(git2::Error::from_str(&format!("{oid} is not a commit")));
     }
     let mut header = parse_header(object.data());
     if shallow.contains(&oid) {

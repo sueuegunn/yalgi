@@ -49,7 +49,7 @@ impl AddView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let nickname = cx.new(|cx| TextField::new("ニックネーム（任意）", NICKNAME_CHARS, cx));
+        let nickname = cx.new(|cx| TextField::new("Nickname (optional)", NICKNAME_CHARS, cx));
         let subscription = cx.subscribe_in(&nickname, window, |this, field, event, window, cx| match event {
             FieldEvent::Changed => {
                 let text = field.read(cx).text().trim().to_owned();
@@ -98,7 +98,7 @@ impl AddView {
             this.update(cx, |this, cx| {
                 this.scan = match result {
                     Ok(paths) => Scan::Found(paths),
-                    Err(error) => Scan::Failed(format!("フォルダを読めませんでした: {error}").into()),
+                    Err(error) => Scan::Failed(format!("Could not read the folder: {error}").into()),
                 };
                 cx.notify();
             })
@@ -153,7 +153,7 @@ impl AddView {
             this.update_in(cx, |this, window, cx| match result {
                 Ok(Ok(Some(paths))) => paths.iter().for_each(|path| on_pick(this, path, window, cx)),
                 Ok(Err(error)) => {
-                    this.error = Some(format!("フォルダを選べませんでした: {error}").into());
+                    this.error = Some(format!("Could not pick a folder: {error}").into());
                     cx.notify();
                 }
                 // 選ばずに閉じた
@@ -220,7 +220,7 @@ impl AddView {
             .w(px(280.))
             .h_full()
             .gap_2()
-            .child(div().flex_none().text_xs().child("ワークスペース"))
+            .child(div().flex_none().text_xs().child("Workspaces"))
             .child(
                 div()
                     .id("workspaces")
@@ -232,9 +232,9 @@ impl AddView {
                     .overflow_y_scroll()
                     .children(rows),
             )
-            .child(button("add-workspace", "＋ ワークスペースを追加").on_click(cx.listener(|this, _, window, cx| {
-                this.pick_folder("ワークスペースに追加", Self::add_workspace, window, cx)
-            })))
+            .child(button("add-workspace", "＋ Add workspace").on_click(
+                cx.listener(|this, _, window, cx| this.pick_folder("Add workspace", Self::add_workspace, window, cx)),
+            ))
     }
 
     fn render_repositories(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -242,14 +242,14 @@ impl AddView {
         let column = div().flex().flex_col().flex_1().min_w_0().h_full().gap_2();
         if self.selected.is_none() {
             return column.child(note(
-                "リポジトリがたくさん入っているフォルダをワークスペースに追加すると、ここから選べるようになります"
+                "Add a folder that contains your repositories as a workspace, then pick repositories from it here."
                     .into(),
             ));
         }
         let list = match &self.scan {
-            Scan::Running => note("探しています…".into()),
+            Scan::Running => note("Searching…".into()),
             Scan::Failed(error) => div().text_color(rgb(0xf2777a)).child(error.clone()).into_any_element(),
-            Scan::Found(paths) if paths.is_empty() => note("このフォルダの直下に Git リポジトリはありません".into()),
+            Scan::Found(paths) if paths.is_empty() => note("No Git repositories directly inside this folder".into()),
             Scan::Found(paths) => div()
                 .id("found")
                 .flex()
@@ -273,15 +273,15 @@ impl AddView {
                         .on_click(cx.listener(move |_, _, _, cx| cx.emit(AddEvent::Picked(picked.clone()))))
                         .child(div().flex_1().min_w_0().truncate().child(folder_name(path)))
                         .when(added, |this| {
-                            this.child(div().flex_none().text_xs().text_color(rgb(0x7a7f87)).child("追加済み"))
+                            this.child(div().flex_none().text_xs().text_color(rgb(0x7a7f87)).child("Added"))
                         })
                 }))
                 .into_any_element(),
         };
         column
-            .child(div().flex_none().text_xs().child("ニックネーム"))
+            .child(div().flex_none().text_xs().child("Nickname"))
             .child(self.nickname.clone())
-            .child(div().flex_none().mt_2().text_xs().child("追加するリポジトリ"))
+            .child(div().flex_none().mt_2().text_xs().child("Repositories to add"))
             .child(list)
     }
 }
@@ -330,18 +330,11 @@ impl Render for AddView {
                     .flex_none()
                     .items_center()
                     .gap_2()
-                    .child(div().flex_1().text_base().child("リポジトリを追加"))
-                    .child(button("pick-repository", "フォルダを直接選ぶ…").on_click(cx.listener(
-                        |this, _, window, cx| {
-                            this.pick_folder(
-                                "追加",
-                                |_, path, _, cx| cx.emit(AddEvent::Picked(path.to_owned())),
-                                window,
-                                cx,
-                            )
-                        },
-                    )))
-                    .child(button("close", "閉じる").on_click(cx.listener(|_, _, _, cx| cx.emit(AddEvent::Closed)))),
+                    .child(div().flex_1().text_base().child("Add repository"))
+                    .child(button("pick-repository", "Choose folder…").on_click(cx.listener(|this, _, window, cx| {
+                        this.pick_folder("Add", |_, path, _, cx| cx.emit(AddEvent::Picked(path.to_owned())), window, cx)
+                    })))
+                    .child(button("close", "Close").on_click(cx.listener(|_, _, _, cx| cx.emit(AddEvent::Closed)))),
             )
             .children(self.error.clone().map(|error| div().flex_none().text_color(rgb(0xf2777a)).child(error)))
             .child(

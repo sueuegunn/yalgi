@@ -67,7 +67,7 @@ impl AppView {
                 Ok(repos) => this.repos = repos,
                 Err(error) => {
                     // 読めなかった一覧を、空の一覧で上書きしない
-                    this.error = Some(format!("一覧を読めませんでした: {error}").into());
+                    this.error = Some(format!("Could not load the repository list: {error}").into());
                     this.file = None;
                 }
             }
@@ -76,7 +76,7 @@ impl AppView {
             match Workspaces::load(file) {
                 Ok(workspaces) => this.workspaces = cx.new(|_| workspaces),
                 Err(error) => {
-                    this.error = Some(format!("ワークスペースを読めませんでした: {error}").into());
+                    this.error = Some(format!("Could not load workspaces: {error}").into());
                     this.workspaces_file = None;
                 }
             }
@@ -85,7 +85,7 @@ impl AppView {
             match Settings::load(file) {
                 Ok(settings) => this.settings = settings,
                 Err(error) => {
-                    this.error = Some(format!("設定を読めませんでした: {error}").into());
+                    this.error = Some(format!("Could not load settings: {error}").into());
                     this.settings_file = None;
                 }
             }
@@ -94,7 +94,7 @@ impl AppView {
             if let Some(file) = &this.workspaces_file
                 && let Err(error) = workspaces.read(cx).save(file)
             {
-                this.error = Some(format!("ワークスペースを保存できませんでした: {error}").into());
+                this.error = Some(format!("Could not save workspaces: {error}").into());
             }
             cx.notify();
         })
@@ -122,7 +122,7 @@ impl AppView {
                 self.save();
             }
             Err(_) => {
-                self.error = Some(format!("Git リポジトリではありません: {}", path.display()).into());
+                self.error = Some(format!("Not a Git repository: {}", path.display()).into());
                 if self.history.is_some() {
                     return cx.notify();
                 }
@@ -135,7 +135,7 @@ impl AppView {
         if let Some(file) = &self.file
             && let Err(error) = self.repos.save(file)
         {
-            self.error = Some(format!("一覧を保存できませんでした: {error}").into());
+            self.error = Some(format!("Could not save the repository list: {error}").into());
         }
     }
 
@@ -153,7 +153,7 @@ impl AppView {
                     if let Some(file) = &this.settings_file
                         && let Err(error) = this.settings.save(file)
                     {
-                        this.error = Some(format!("設定を保存できませんでした: {error}").into());
+                        this.error = Some(format!("Could not save settings: {error}").into());
                     }
                     cx.notify();
                 });
@@ -329,7 +329,7 @@ impl AppView {
             .border_r_1()
             .border_color(rgb(0x2f3239))
             .child(
-                header("リポジトリ").child(
+                header("Repositories").child(
                     div()
                         .id("add")
                         .px_2()
@@ -338,14 +338,14 @@ impl AppView {
                         .hover(|this| this.bg(rgb(0x3a3e46)))
                         .cursor_pointer()
                         .on_click(cx.listener(Self::open_add_view))
-                        .child("＋ 追加"),
+                        .child("＋ Add"),
                 ),
             )
             .children(
                 self.error.clone().map(|error| div().px_2().pb_1().text_xs().text_color(rgb(0xf2777a)).child(error)),
             )
             .child(div().id("repos").flex().flex_col().flex_1().min_h_0().overflow_y_scroll().children(repos))
-            .child(header("ブランチ").border_t_1().border_color(rgb(0x2f3239)))
+            .child(header("Branch").border_t_1().border_color(rgb(0x2f3239)))
             .child(uniform_list("branches", branch_count, cx.processor(Self::render_branches)).flex_1().min_h_0())
     }
 }
@@ -361,7 +361,7 @@ impl Render for AppView {
                 .items_center()
                 .justify_center()
                 .text_color(rgb(0xa0a4ab))
-                .child("左上の「＋ 追加」からリポジトリを追加してください")
+                .child("Click “＋ Add” at the top left to add a repository")
                 .into_any_element(),
         };
         div()

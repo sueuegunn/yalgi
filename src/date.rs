@@ -5,6 +5,6 @@ use chrono::{Local, TimeZone};
 pub fn format(seconds: i64) -> String {
     match Local.timestamp_opt(seconds, 0).earliest() {
         Some(time) => time.format("%Y-%m-%d %H:%M").to_string(),
-        None => "(不正な日時)".into(),
+        None => "(invalid date)".into(),
     }
 }
