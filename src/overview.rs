@@ -129,7 +129,7 @@ mod tests {
         assert_eq!(ids, [0, 1, 3, 4, 5, 7, 8]);
         assert_eq!(overview.skipped, [0, 2, 0, 2, 0, 0, 0]);
         assert_eq!(overview.kept, 5);
-        let rows = graph::rows(&overview.rows.chunks, 0..7);
+        let rows = graph::rows(&overview.rows.chunks, 0..7, None);
         assert_eq!((rows[2].node, &rows[2].outgoing[..]), (0, &[0, 1][..]));
         // まとめた行は、自分の列をまっすぐ通る
         assert_eq!((rows[3].node, &rows[3].incoming[..], &rows[3].outgoing[..]), (0, &[0][..], &[0][..]));

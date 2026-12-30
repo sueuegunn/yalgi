@@ -13,7 +13,7 @@ use gpui::{
 
 use crate::{
     add_view::{AddEvent, AddView},
-    history_view::{HistoryView, ModeChanged},
+    history_view::{BRANCH_COLOR, HistoryView, ModeChanged},
     repo_list::RepoList,
     settings::Settings,
     workspace::{Workspaces, folder_name},
@@ -276,11 +276,12 @@ impl AppView {
 
     fn render_branches(&mut self, range: Range<usize>, _: &mut Window, cx: &mut Context<Self>) -> Vec<Stateful<Div>> {
         let Some((history, _)) = &self.history else { return Vec::new() };
-        let branches = history.read(cx).branches();
+        let (branches, active) = (history.read(cx).branches(), history.read(cx).branch());
         range
             .filter_map(|index| Some((index, branches.get(index)?)))
             .map(|(index, branch)| {
-                let (oid, history) = (branch.oid, history.clone());
+                let (oid, name, history) = (branch.oid, branch.name.clone(), history.clone());
+                let active = active == Some(&*branch.name);
                 div()
                     .id(index)
                     .flex()
@@ -291,7 +292,14 @@ impl AppView {
                     .px_2()
                     .hover(|this| this.bg(rgb(0x2a2d33)))
                     .cursor_pointer()
-                    .on_click(move |_, _, cx| history.update(cx, |history, cx| history.show_commit(oid, cx)))
+                    .when(active, |this| this.bg(rgb(0x2a2d33)).text_color(rgb(BRANCH_COLOR)))
+                    .on_click(move |_, _, cx| {
+                        history.update(cx, |history, cx| {
+                            if history.toggle_branch(&name, cx) {
+                                history.show_commit(oid, cx);
+                            }
+                        })
+                    })
                     .child(
                         div()
                             .flex_none()

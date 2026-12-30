@@ -13,6 +13,10 @@ const DOT_MARGIN: f32 = 2.;
 /// 省略を表す 3 点の間隔と、線からはみ出す幅
 const GAP_DOT_SPACING: f32 = 7.;
 const GAP_DOT_MARGIN: f32 = 0.5;
+/// グラフの後ろの色
+pub const BACKGROUND: u32 = 0x1e2025;
+/// 目立たせないものの濃さ
+pub const DIM_OPACITY: f32 = 0.4;
 const LANE_COLORS: [u32; 8] = [0x4f9cf9, 0xf2777a, 0x7bc77e, 0xf5b85a, 0xb48ef0, 0x4cc3c7, 0xf08fc0, 0xa3b04a];
 
 /// グラフの左端から、列の中心までの距離。幅に収まらない列なら `None`。
@@ -20,8 +24,17 @@ pub fn lane_center(lane: u16) -> Option<f32> {
     (lane < MAX_VISIBLE_LANES).then(|| LANE_WIDTH * (f32::from(lane) + 0.5))
 }
 
-pub fn lane_color(lane: u16) -> Hsla {
-    rgb(LANE_COLORS[usize::from(lane) % LANE_COLORS.len()]).into()
+/// `dim` なら、背景に近づけて目立たなくした色。重なりが濃く見えないように、透かさずに混ぜる。
+pub fn lane_color(lane: u16, dim: bool) -> Hsla {
+    let mut color = rgb(LANE_COLORS[usize::from(lane) % LANE_COLORS.len()]);
+    if dim {
+        let background = rgb(BACKGROUND);
+        let mix = |from: f32, to: f32| from + (to - from) * DIM_OPACITY;
+        color.r = mix(background.r, color.r);
+        color.g = mix(background.g, color.g);
+        color.b = mix(background.b, color.b);
+    }
+    color.into()
 }
 
 fn to_device(value: f32, scale: f32) -> Pixels {
@@ -39,54 +52,70 @@ fn lane_positions(bounds: Bounds<Pixels>, window: &Window) -> (Pixels, [Pixels; 
     (line, xs)
 }
 
-/// 上端から下端まで素通りする線だけを描く。
-pub fn paint_lines(lanes: &[u16], bounds: Bounds<Pixels>, window: &mut Window) {
+/// 上端から下端まで素通りする線だけを描く。目立たせる線が上に重なるように、先に `dim` の線を描く。
+pub fn paint_lines(lanes: &[u16], dim: &[u16], bounds: Bounds<Pixels>, window: &mut Window) {
+    for is_dim in [true, false] {
+        paint_lines_of(lanes, dim, is_dim, bounds, window);
+    }
+}
+
+fn paint_lines_of(lanes: &[u16], dim: &[u16], is_dim: bool, bounds: Bounds<Pixels>, window: &mut Window) {
     let (line, xs) = lane_positions(bounds, window);
-    for &lane in lanes.iter().filter(|lane| **lane < MAX_VISIBLE_LANES) {
+    for &lane in lanes.iter().filter(|lane| **lane < MAX_VISIBLE_LANES && dim.contains(lane) == is_dim) {
         let origin = point(xs[usize::from(lane)] - line / 2., bounds.top());
-        window.paint_quad(fill(Bounds::new(origin, size(line, bounds.size.height)), lane_color(lane)));
+        window.paint_quad(fill(Bounds::new(origin, size(line, bounds.size.height)), lane_color(lane, is_dim)));
     }
 }
 
 /// `gap` なら、コミットの点の代わりに、省略を表す縦の 3 点を描く。
 pub fn paint_graph(graph: &RowGraph, gap: bool, bounds: Bounds<Pixels>, window: &mut Window) {
+    for is_dim in [true, false] {
+        paint_lines_of(&graph.passing, &graph.dim_above, is_dim, bounds, window);
+        if graph.node < MAX_VISIBLE_LANES {
+            paint_node(graph, gap, is_dim, bounds, window);
+        }
+    }
+}
+
+/// コミットの点と、そこに出入りする線のうち、`is_dim` に合うものだけを描く。
+fn paint_node(graph: &RowGraph, gap: bool, is_dim: bool, bounds: Bounds<Pixels>, window: &mut Window) {
     let (line, xs) = lane_positions(bounds, window);
     let x = |lane: u16| xs[usize::from(lane)];
     let scale = window.scale_factor();
     let device = |value: f32| to_device(value, scale);
     let (top, middle, bottom) = (bounds.top(), bounds.center().y, bounds.bottom());
-
-    paint_lines(&graph.passing, bounds, window);
-    if graph.node >= MAX_VISIBLE_LANES {
-        return;
-    }
     let node = point(x(graph.node), middle);
     let dot = |center_y: Pixels, radius: Pixels, window: &mut Window| {
         let top = window.pixel_snap(center_y - radius);
         let area = Bounds::new(point(node.x - radius, top), size(radius * 2., radius * 2.));
-        window.paint_quad(fill(area, lane_color(graph.node)).corner_radii(radius));
+        window.paint_quad(fill(area, lane_color(graph.node, is_dim)).corner_radii(radius));
     };
     if gap {
-        for offset in [-GAP_DOT_SPACING, 0., GAP_DOT_SPACING] {
-            dot(middle + px(offset), line / 2. + device(GAP_DOT_MARGIN), window);
+        if graph.dim_node == is_dim {
+            for offset in [-GAP_DOT_SPACING, 0., GAP_DOT_SPACING] {
+                dot(middle + px(offset), line / 2. + device(GAP_DOT_MARGIN), window);
+            }
         }
         return;
     }
-    let ends = graph.incoming.iter().map(|lane| (lane, top)).chain(graph.outgoing.iter().map(|lane| (lane, bottom)));
-    for (&lane, y) in ends.filter(|(lane, _)| **lane < MAX_VISIBLE_LANES) {
+    let incoming = graph.incoming.iter().map(|lane| (*lane, top, graph.dim_above.contains(lane)));
+    let outgoing = graph.outgoing.iter().map(|lane| (*lane, bottom, graph.dim_outgoing.contains(lane)));
+    for (lane, y, _) in incoming.chain(outgoing).filter(|(lane, _, dim)| *lane < MAX_VISIBLE_LANES && *dim == is_dim) {
         if lane == graph.node {
             let area = Bounds::new(point(node.x - line / 2., y.min(middle)), size(line, bounds.size.height / 2.));
-            window.paint_quad(fill(area, lane_color(lane)));
+            window.paint_quad(fill(area, lane_color(lane, is_dim)));
             continue;
         }
         let mut path = PathBuilder::stroke(line);
         path.move_to(node);
         path.curve_to(point(x(lane), y), point(x(lane), middle));
         if let Ok(path) = path.build() {
-            window.paint_path(path, lane_color(lane.max(graph.node)));
+            window.paint_path(path, lane_color(lane.max(graph.node), is_dim));
         }
     }
-    // 線の両側に同じ幅だけはみ出させる
-    let radius = line / 2. + device(DOT_MARGIN);
-    dot(node.y, radius, window);
+    if graph.dim_node == is_dim {
+        // 線の両側に同じ幅だけはみ出させる
+        let radius = line / 2. + device(DOT_MARGIN);
+        dot(node.y, radius, window);
+    }
 }

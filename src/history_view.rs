@@ -16,8 +16,8 @@ use gpui::{
 use crate::{
     app_view::SIDEBAR_WIDTH,
     date,
-    graph::{self, RowGraph},
-    graph_paint::{GRAPH_WIDTH, lane_center, lane_color, paint_graph, paint_lines},
+    graph::{self, Highlight, RowGraph},
+    graph_paint::{BACKGROUND, DIM_OPACITY, GRAPH_WIDTH, lane_center, lane_color, paint_graph, paint_lines},
     history::{self, Branch, Event, History, Refs},
     lines::{self, Line, Lines},
     overview::Overview,
@@ -32,6 +32,10 @@ const NAME_SIZE: f32 = 12.;
 /// 行の左右の余白と、グラフと文字の間隔
 const ROW_PADDING: f32 = 8.;
 const ROW_GAP: f32 = 8.;
+/// 幹として扱うブランチ
+const TRUNK_NAMES: [&str; 5] = ["main", "master", "origin/HEAD", "origin/main", "origin/master"];
+/// 選択中のブランチ名の色
+pub const BRANCH_COLOR: u32 = 0xf5b85a;
 const INFO_CACHE_LIMIT: usize = 1000;
 
 #[derive(Clone)]
@@ -80,6 +84,8 @@ pub struct HistoryView {
     name_ends: HashMap<Oid, Vec<usize>>,
     char_widths: HashMap<char, f32>,
     state: LoadState,
+    /// 目立たせているブランチの名前と、その履歴
+    branch: Option<(String, Highlight)>,
     selected: Option<Oid>,
     jump: Option<Jump>,
     texts: HashMap<Oid, RowText>,
@@ -138,6 +144,7 @@ impl HistoryView {
             name_ends: HashMap::new(),
             char_widths: HashMap::new(),
             state: LoadState::Loading,
+            branch: None,
             selected: None,
             jump: None,
             texts: HashMap::new(),
@@ -171,6 +178,9 @@ impl HistoryView {
                 self.state = LoadState::Finished;
                 if self.mode == ViewMode::Overview {
                     self.change_rows(Self::update_overview);
+                } else {
+                    // 読み込み中に選んだブランチは、途中までしか調べていない
+                    self.reset_branch(self.branch.as_ref().map(|(name, _)| name.clone()));
                 }
                 if let Some(bench) = &mut self.bench {
                     bench.loaded = Some(self.started.elapsed());
@@ -294,6 +304,30 @@ impl HistoryView {
         }
     }
 
+    /// `name` に関連するコミットを調べ直す。もう無い名前なら、目立たせるのをやめる。
+    fn reset_branch(&mut self, name: Option<String>) {
+        self.branch = name.and_then(|name| {
+            let labels = &self.history.refs.labels;
+            let (tip, _) = labels.iter().find(|(_, names)| names.contains(&name))?;
+            let is_trunk = |names: &Vec<String>| names.iter().any(|name| TRUNK_NAMES.contains(&&**name));
+            let trunks: Vec<_> = labels.iter().filter(|(_, names)| is_trunk(names)).map(|(oid, _)| *oid).collect();
+            let highlight = Highlight::new(&self.shown().chunks, *tip, &trunks);
+            Some((name, highlight))
+        });
+    }
+
+    pub fn branch(&self) -> Option<&str> {
+        self.branch.as_ref().map(|(name, _)| &**name)
+    }
+
+    /// ブランチを選んで目立たせる。選択中のものなら解除する。解除したら `false` を返す。
+    pub fn toggle_branch(&mut self, name: &str, cx: &mut Context<Self>) -> bool {
+        let name = (self.branch() != Some(name)).then(|| name.to_owned());
+        self.reset_branch(name);
+        cx.notify();
+        self.branch.is_some()
+    }
+
     /// 増えたコミットのぶん、画面の行を増やす。
     fn extend_lines(&mut self) {
         let mut lines = std::mem::take(&mut self.lines);
@@ -317,6 +351,7 @@ impl HistoryView {
         change(self);
         self.lines = Lines::default();
         self.extend_lines();
+        self.reset_branch(self.branch.as_ref().map(|(name, _)| name.clone()));
 
         let new = self.shown();
         // 選択中のコミットが見えていれば、それを優先する
@@ -404,6 +439,10 @@ impl HistoryView {
         match event.keystroke.key.as_str() {
             "home" => self.jump_to_newest(cx),
             "end" => self.jump_to(Jump::Oldest, cx),
+            "escape" => {
+                self.branch = None;
+                cx.notify();
+            }
             _ => {}
         }
     }
@@ -443,7 +482,8 @@ impl HistoryView {
             return Vec::new();
         }
         let first = self.lines.at(range.start).row();
-        let graphs = graph::rows(&self.shown().chunks, first..self.lines.at(range.end - 1).row() + 1);
+        let highlight = self.branch.as_ref().map(|(_, highlight)| highlight);
+        let graphs = graph::rows(&self.shown().chunks, first..self.lines.at(range.end - 1).row() + 1, highlight);
         range
             .map(|index| {
                 let line = self.lines.at(index);
@@ -454,6 +494,7 @@ impl HistoryView {
                 }
                 let oid = self.shown().oid(row);
                 let selected = self.selected == Some(oid);
+                let opacity = if graph.dim_node { DIM_OPACITY } else { 1. };
                 let base = div()
                     .id(index)
                     .flex()
@@ -477,25 +518,37 @@ impl HistoryView {
                     let lanes = graph.below();
                     return base
                         .child(
-                            canvas(|_, _, _| (), move |bounds, _, window, _| paint_lines(&lanes, bounds, window))
-                                .flex_none()
-                                .w(px(GRAPH_WIDTH))
-                                .h_full(),
+                            canvas(
+                                |_, _, _| (),
+                                move |bounds, _, window, _| paint_lines(&lanes, &graph.dim_below, bounds, window),
+                            )
+                            .flex_none()
+                            .w(px(GRAPH_WIDTH))
+                            .h_full(),
                         )
-                        .child(div().flex().flex_1().min_w_0().gap(px(NAME_GAP)).children(names.into_iter().map(
-                            |name| {
+                        .child(div().flex().flex_1().min_w_0().gap(px(NAME_GAP)).opacity(opacity).children(
+                            names.into_iter().enumerate().map(|(index, name)| {
+                                let active = self.branch() == Some(&*name);
+                                let label = name.clone();
                                 // 1 つで幅を超える名前だけは、末尾を省略する
                                 div()
+                                    .id(index)
                                     .flex_none()
                                     .max_w_full()
                                     .truncate()
                                     .px(px(NAME_PADDING))
                                     .rounded_sm()
-                                    .bg(rgb(0x3b5a3f))
+                                    .cursor_pointer()
+                                    .when(active, |this| this.bg(rgb(BRANCH_COLOR)).text_color(rgb(0x17191d)))
+                                    .when(!active, |this| this.bg(rgb(0x3b5a3f)).hover(|this| this.bg(rgb(0x4d7553))))
                                     .text_size(px(NAME_SIZE))
-                                    .child(name)
-                            },
-                        )))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.toggle_branch(&name, cx);
+                                    }))
+                                    .child(label)
+                            }),
+                        ))
                         .into_any_element();
                 }
                 let text = self.text(oid);
@@ -506,9 +559,9 @@ impl HistoryView {
                         .w(px(GRAPH_WIDTH))
                         .h_full(),
                 )
-                .child(div().flex_1().min_w_0().truncate().child(text.summary))
-                .child(div().flex_none().w(px(160.)).truncate().text_color(gray).child(text.author))
-                .child(div().flex_none().w(px(130.)).text_color(gray).child(date))
+                .child(div().flex_1().min_w_0().truncate().opacity(opacity).child(text.summary))
+                .child(div().flex_none().w(px(160.)).truncate().opacity(opacity).text_color(gray).child(text.author))
+                .child(div().flex_none().w(px(130.)).opacity(opacity).text_color(gray).child(date))
                 .into_any_element()
             })
             .collect()
@@ -568,7 +621,7 @@ impl HistoryView {
 /// 省いたコミットをまとめた行。縦の 3 点と、その右に数だけを出す。
 fn render_gap(graph: RowGraph, count: u32) -> impl IntoElement {
     // 幅に収まらない列なら、グラフの右に出す
-    let color = lane_color(graph.node);
+    let color = lane_color(graph.node, graph.dim_node);
     let (left, label) = match lane_center(graph.node) {
         Some(center) => (center + 3., count.to_string()),
         None => (GRAPH_WIDTH, format!("⋮ {count}")),
@@ -622,7 +675,7 @@ impl Render for HistoryView {
             .flex()
             .flex_col()
             .size_full()
-            .bg(rgb(0x1e2025))
+            .bg(rgb(BACKGROUND))
             .text_color(rgb(0xe3e5e8))
             .text_sm()
             .child(list)
