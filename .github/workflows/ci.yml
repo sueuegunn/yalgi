@@ -1,0 +1,44 @@
+# main への push とプルリクエストで、Windows と macOS のどちらでも動くか確かめる。
+# macOS の dmg と起動した画面は、実行結果のページから取れる。
+name: 検査
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # 版と部品は rust-toolchain.toml に書いてある
+      - run: rustup toolchain install
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+      - name: dmg を作る
+        if: runner.os == 'macOS'
+        run: bash scripts/bundle-macos.sh yalgi_macos_universal.dmg
+      - name: 起動して履歴を描けるか確かめる
+        if: runner.os == 'macOS'
+        run: bash scripts/smoke-macos.sh screenshot.png
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && runner.os == 'macOS'
+        with:
+          name: macos
+          path: |
+            yalgi_macos_universal.dmg
+            screenshot.png

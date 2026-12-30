@@ -9,7 +9,8 @@ dirs = "6"
 futures = { version = "0.3", default-features = false, features = ["std"] }
 git2 = { version = "0.22.0", default-features = false }
 gpui = "0.3.0"
-gpui_platform = "0.3.0"
+# どちらも macOS だけに効く。font-kit がないと文字が描かれず、runtime_shaders がないとビルドに Xcode の追加部品が要る
+gpui_platform = { version = "0.3.0", features = ["font-kit", "runtime_shaders"] }
 
 [profile.release]
 lto = "thin"

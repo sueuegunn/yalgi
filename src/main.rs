@@ -19,7 +19,12 @@ mod workspace;
 use std::{path::PathBuf, time::Instant};
 
 use app_view::AppView;
-use gpui::{App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px, size};
+use gpui::{
+    App, Bounds, KeyBinding, Menu, MenuItem, TitlebarOptions, WindowBounds, WindowOptions, actions, prelude::*, px,
+    size,
+};
+
+actions!(yalgi, [Quit]);
 
 /// 使い方: `yalgi [一覧に追加して開くリポジトリのパス] [--bench 結果の出力先]`
 fn main() {
@@ -40,6 +45,12 @@ fn main() {
     unsafe { git2::opts::enable_caching(false) };
 
     gpui_platform::application().run(move |cx: &mut App| {
+        // macOS では、メニューがないと Cmd+Q で終了できない
+        if cfg!(target_os = "macos") {
+            cx.on_action(|_: &Quit, cx| cx.quit());
+            cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
+            cx.set_menus([Menu::new("yalgi").items([MenuItem::action("Quit yalgi", Quit)])]);
+        }
         let bounds = Bounds::centered(None, size(px(1200.), px(800.)), cx);
         let options = WindowOptions {
             // これより狭いと、コミットメッセージがほとんど読めない

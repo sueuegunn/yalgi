@@ -15,7 +15,12 @@
 
 ## インストール
 
-[Releases](../../releases) から `yalgi_*_windows_x64.zip` を取り、中の `yalgi.exe` を好きな場所に置いて開きます。署名していないため、初回の起動で警告が出ます。進め方は各リリースの説明に書いています。
+[Releases](../../releases) から取ります。どちらも署名していないため、初回の起動で警告が出ます。進め方は各リリースの説明に書いています。
+
+| | ファイル | 入れ方 |
+|---|---|---|
+| Windows | `yalgi_*_windows_x64.zip` | 中の `yalgi.exe` を好きな場所に置いて開く |
+| macOS（12 以降） | `yalgi_*_macos_universal.dmg` | yalgi を「アプリケーション」に入れて開く |
 
 ## 使い方
 
@@ -34,10 +39,10 @@
 
 ## ビルド
 
-[Rust](https://rustup.rs/) が必要です。いまは Windows だけで動作を確かめています。
+[Rust](https://rustup.rs/) が必要です。macOS では Xcode のコマンドラインツールも要ります。
 
 ```
 cargo build --release
 ```
 
-`target/release/yalgi.exe` ができます。
+`target/release` に実行ファイルができます。macOS で dmg を作るときは `bash scripts/bundle-macos.sh yalgi.dmg` を実行します。

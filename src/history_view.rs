@@ -36,7 +36,7 @@ const ROW_GAP: f32 = 8.;
 /// 切り替えなどを置く、いちばん下の帯の高さ
 const FOOTER_HEIGHT: f32 = 34.;
 const AUTHOR_WIDTH: f32 = 160.;
-const DATE_WIDTH: f32 = 130.;
+const DATE_WIDTH: f32 = 136.;
 /// 幹として扱うブランチ
 const TRUNK_NAMES: [&str; 5] = ["main", "master", "origin/HEAD", "origin/main", "origin/master"];
 /// 選択中のブランチ名の色

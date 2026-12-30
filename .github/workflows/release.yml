@@ -1,4 +1,4 @@
-# v から始まるタグを push すると、Windows の配布用ファイルを作り、下書きのリリースに置く。
+# v から始まるタグを push すると、Windows と macOS の配布用ファイルを作り、下書きのリリースに置く。
 # 公開は GitHub の画面で下書きを確かめてから手で行う。
 # 使う Action はコミットのハッシュで固定する（タグを書き換えられても中身が変わらないように）。
 name: リリース
@@ -14,15 +14,19 @@ defaults:
   run:
     shell: bash
 
+env:
+  GH_TOKEN: ${{ github.token }}
+
 jobs:
-  build:
-    runs-on: windows-latest
+  # 並列のビルドに作らせると二重にできうるので、下書きは先に 1 つだけ作る
+  draft:
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: タグと Cargo.toml のバージョンが同じか確かめる
         run: |
-          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | tr -d '\r' | head -1)
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           if [ "$GITHUB_REF_NAME" != "v$version" ]; then
             echo "::error::タグ $GITHUB_REF_NAME と Cargo.toml の $version が違う"
             exit 1
@@ -38,20 +42,44 @@ jobs:
           fi
           { cat "$notes"; echo; cat docs/release-notes/common.md; } > notes.md
 
+      - name: 下書きのリリースを作る
+        run: |
+          gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1 ||
+            gh release create "$GITHUB_REF_NAME" --verify-tag --draft --title "yalgi $GITHUB_REF_NAME" --notes-file notes.md
+
+  build:
+    needs: draft
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            suffix: windows_x64.zip
+          - os: macos-latest
+            suffix: macos_universal.dmg
+    runs-on: ${{ matrix.os }}
+    env:
+      ASSET: yalgi_${{ github.ref_name }}_${{ matrix.suffix }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
       # 版と部品は rust-toolchain.toml に書いてある
       - run: rustup toolchain install
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
-      - run: cargo build --release --locked
 
-      - name: 配布用の zip を作る
-        run: 7z a "yalgi_${GITHUB_REF_NAME}_windows_x64.zip" ./target/release/yalgi.exe
-
-      # 流し直したときは、すでにある下書きのファイルを置き換える
-      - name: 下書きのリリースに置く
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Windows の zip を作る
+        if: runner.os == 'Windows'
         run: |
-          gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1 ||
-            gh release create "$GITHUB_REF_NAME" --verify-tag --draft --title "yalgi $GITHUB_REF_NAME" --notes-file notes.md
-          gh release upload "$GITHUB_REF_NAME" "yalgi_${GITHUB_REF_NAME}_windows_x64.zip" --clobber
+          cargo build --release --locked
+          7z a "$ASSET" ./target/release/yalgi.exe
+
+      - name: macOS の dmg を作る
+        if: runner.os == 'macOS'
+        run: |
+          bash scripts/bundle-macos.sh "$ASSET"
+          bash scripts/smoke-macos.sh "$RUNNER_TEMP/screenshot.png"
+
+      # 流し直したときは、すでにあるファイルを置き換える
+      - name: 下書きのリリースに置く
+        run: gh release upload "$GITHUB_REF_NAME" "$ASSET" --clobber
