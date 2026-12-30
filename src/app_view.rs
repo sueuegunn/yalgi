@@ -13,8 +13,9 @@ use gpui::{
 
 use crate::{
     add_view::{AddEvent, AddView},
-    history_view::HistoryView,
+    history_view::{HistoryView, ModeChanged},
     repo_list::RepoList,
+    settings::Settings,
     workspace::{Workspaces, folder_name},
 };
 
@@ -30,7 +31,10 @@ pub struct AppView {
     /// リポジトリを追加する画面。開いている間は履歴の代わりに表示する
     adding: Option<(Entity<AddView>, Subscription)>,
     /// 開いている履歴は 1 つだけ。タブを増やしてもメモリが増えないように、切り替えたら捨てる
-    history: Option<(Entity<HistoryView>, Subscription)>,
+    history: Option<(Entity<HistoryView>, [Subscription; 2])>,
+    settings: Settings,
+    /// 設定の保存先。`None` なら保存しない
+    settings_file: Option<PathBuf>,
     error: Option<SharedString>,
     started: Instant,
     bench: Option<PathBuf>,
@@ -49,7 +53,9 @@ impl AppView {
             repos: RepoList::default(),
             file: config.as_ref().map(|dir| dir.join("repositories.txt")),
             workspaces: cx.new(|_| Workspaces::default()),
-            workspaces_file: config.map(|dir| dir.join("workspaces.txt")),
+            workspaces_file: config.as_ref().map(|dir| dir.join("workspaces.txt")),
+            settings: Settings::default(),
+            settings_file: config.map(|dir| dir.join("settings.txt")),
             adding: None,
             history: None,
             error: None,
@@ -72,6 +78,15 @@ impl AppView {
                 Err(error) => {
                     this.error = Some(format!("ワークスペースを読めませんでした: {error}").into());
                     this.workspaces_file = None;
+                }
+            }
+        }
+        if let Some(file) = &this.settings_file {
+            match Settings::load(file) {
+                Ok(settings) => this.settings = settings,
+                Err(error) => {
+                    this.error = Some(format!("設定を読めませんでした: {error}").into());
+                    this.settings_file = None;
                 }
             }
         }
@@ -131,9 +146,18 @@ impl AppView {
             Some(path) => {
                 let (path, started, bench) = (path.to_owned(), self.started, self.bench.take());
                 let title = format!("{} - yalgi", folder_name(&path));
-                let history = cx.new(|cx| HistoryView::new(path, started, bench, cx));
-                let subscription = cx.observe(&history, |_, _, cx| cx.notify());
-                self.history = Some((history, subscription));
+                let history = cx.new(|cx| HistoryView::new(path, self.settings.view, started, bench, cx));
+                let changed = cx.observe(&history, |_, _, cx| cx.notify());
+                let mode = cx.subscribe(&history, |this, _, ModeChanged(mode), cx| {
+                    this.settings.view = *mode;
+                    if let Some(file) = &this.settings_file
+                        && let Err(error) = this.settings.save(file)
+                    {
+                        this.error = Some(format!("設定を保存できませんでした: {error}").into());
+                    }
+                    cx.notify();
+                });
+                self.history = Some((history, [changed, mode]));
                 title
             }
             None => "yalgi".into(),

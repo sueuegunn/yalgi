@@ -27,6 +27,8 @@ pub struct Refs {
     pub labels: HashMap<Oid, Vec<String>>,
     /// ローカルブランチ。最近コミットされた順
     pub branches: Vec<Branch>,
+    /// ブランチ (リモートのものも含む) と HEAD の先頭。タグは含まない
+    pub tips: HashSet<Oid>,
     shallow: HashSet<Oid>,
 }
 
@@ -142,6 +144,7 @@ fn read_refs(repo: &Repository) -> Result<Refs, git2::Error> {
     let head = repo.head().ok();
     if let Some(commit) = head.as_ref().and_then(|head| head.peel_to_commit().ok()) {
         refs.labels.entry(commit.id()).or_default().push("HEAD".into());
+        refs.tips.insert(commit.id());
     }
     for reference in repo.references()?.flatten() {
         if !(reference.is_branch() || reference.is_remote() || reference.is_tag()) {
@@ -157,6 +160,9 @@ fn read_refs(repo: &Repository) -> Result<Refs, git2::Error> {
                 time: commit.time().seconds(),
                 current: head.as_ref().is_some_and(|head| head.name_bytes() == reference.name_bytes()),
             });
+        }
+        if !reference.is_tag() {
+            refs.tips.insert(commit.id());
         }
         refs.labels.entry(commit.id()).or_default().push(name);
     }

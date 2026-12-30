@@ -10,13 +10,22 @@ pub const GRAPH_WIDTH: f32 = LANE_WIDTH * MAX_VISIBLE_LANES as f32;
 const LINE_WIDTH: f32 = 2.;
 /// 点が線から左右にはみ出す幅
 const DOT_MARGIN: f32 = 2.;
+/// 省略を表す 3 点の間隔と、線からはみ出す幅
+const GAP_DOT_SPACING: f32 = 7.;
+const GAP_DOT_MARGIN: f32 = 0.5;
 const LANE_COLORS: [u32; 8] = [0x4f9cf9, 0xf2777a, 0x7bc77e, 0xf5b85a, 0xb48ef0, 0x4cc3c7, 0xf08fc0, 0xa3b04a];
 
-fn lane_color(lane: u16) -> Hsla {
+/// グラフの左端から、列の中心までの距離。幅に収まらない列なら `None`。
+pub fn lane_center(lane: u16) -> Option<f32> {
+    (lane < MAX_VISIBLE_LANES).then(|| LANE_WIDTH * (f32::from(lane) + 0.5))
+}
+
+pub fn lane_color(lane: u16) -> Hsla {
     rgb(LANE_COLORS[usize::from(lane) % LANE_COLORS.len()]).into()
 }
 
-pub fn paint_graph(graph: &RowGraph, bounds: Bounds<Pixels>, window: &mut Window) {
+/// `gap` なら、コミットの点の代わりに、省略を表す縦の 3 点を描く。
+pub fn paint_graph(graph: &RowGraph, gap: bool, bounds: Bounds<Pixels>, window: &mut Window) {
     // 線と点は画面の画素に丸めて描かれる。丸めたあとも中心が揃うように、先に画素単位で決めておく
     let scale = window.scale_factor();
     let device = |value: f32| px((value * scale).round() / scale);
@@ -36,6 +45,17 @@ pub fn paint_graph(graph: &RowGraph, bounds: Bounds<Pixels>, window: &mut Window
         return;
     }
     let node = point(x(graph.node), middle);
+    let dot = |center_y: Pixels, radius: Pixels, window: &mut Window| {
+        let top = window.pixel_snap(center_y - radius);
+        let area = Bounds::new(point(node.x - radius, top), size(radius * 2., radius * 2.));
+        window.paint_quad(fill(area, lane_color(graph.node)).corner_radii(radius));
+    };
+    if gap {
+        for offset in [-GAP_DOT_SPACING, 0., GAP_DOT_SPACING] {
+            dot(middle + px(offset), line / 2. + device(GAP_DOT_MARGIN), window);
+        }
+        return;
+    }
     let ends = graph.incoming.iter().map(|lane| (lane, top)).chain(graph.outgoing.iter().map(|lane| (lane, bottom)));
     for (&lane, y) in ends.filter(|(lane, _)| **lane < MAX_VISIBLE_LANES) {
         if lane == graph.node {
@@ -52,7 +72,5 @@ pub fn paint_graph(graph: &RowGraph, bounds: Bounds<Pixels>, window: &mut Window
     }
     // 線の両側に同じ幅だけはみ出させる
     let radius = line / 2. + device(DOT_MARGIN);
-    let top = window.pixel_snap(node.y - radius);
-    let dot = Bounds::new(point(node.x - radius, top), size(radius * 2., radius * 2.));
-    window.paint_quad(fill(dot, lane_color(graph.node)).corner_radii(radius));
+    dot(node.y, radius, window);
 }

@@ -3,22 +3,23 @@ use std::{
     fmt::Write as _,
     ops::Range,
     path::PathBuf,
-    sync::Arc,
     time::{Duration, Instant},
 };
 
 use futures::{StreamExt as _, channel::mpsc};
 use git2::{Oid, Repository};
 use gpui::{
-    Context, FocusHandle, KeyDownEvent, ScrollStrategy, SharedString, UniformListScrollHandle, Window, canvas, div,
-    prelude::*, px, rgb, uniform_list,
+    AnyElement, Context, EventEmitter, FocusHandle, KeyDownEvent, ScrollStrategy, SharedString,
+    UniformListScrollHandle, Window, canvas, div, prelude::*, px, rgb, rgba, uniform_list,
 };
 
 use crate::{
     date,
-    graph::{self, Chunk},
-    graph_paint::{GRAPH_WIDTH, paint_graph},
+    graph::{self, RowGraph},
+    graph_paint::{GRAPH_WIDTH, lane_center, lane_color, paint_graph},
     history::{self, Branch, Event, History, Refs},
+    overview::Overview,
+    settings::ViewMode,
 };
 
 const ROW_HEIGHT: f32 = 24.;
@@ -60,6 +61,9 @@ pub struct HistoryView {
     refreshing: bool,
     repo: Option<Repository>,
     history: History,
+    mode: ViewMode,
+    /// 概略モードで並べる行。読み込みが終わるまでと、通常モードの間は空
+    overview: Overview,
     state: LoadState,
     selected: Option<Oid>,
     jump: Option<Jump>,
@@ -70,8 +74,19 @@ pub struct HistoryView {
     bench: Option<Bench>,
 }
 
+/// 表示の切り替え
+pub struct ModeChanged(pub ViewMode);
+
+impl EventEmitter<ModeChanged> for HistoryView {}
+
 impl HistoryView {
-    pub fn new(path: PathBuf, started: Instant, bench: Option<PathBuf>, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        path: PathBuf,
+        mode: ViewMode,
+        started: Instant,
+        bench: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let repo = Repository::discover(&path).ok();
         let (sender, mut events) = mpsc::unbounded();
         let load_path = path.clone();
@@ -88,6 +103,7 @@ impl HistoryView {
                 this.update(cx, |this, cx| {
                     this.state = LoadState::Failed(error.message().to_owned());
                     this.jump = None;
+                    this.update_overview();
                     cx.notify();
                 })
                 .ok();
@@ -100,6 +116,8 @@ impl HistoryView {
             refreshing: false,
             repo,
             history: History::default(),
+            mode,
+            overview: Overview::default(),
             state: LoadState::Loading,
             selected: None,
             jump: None,
@@ -123,9 +141,10 @@ impl HistoryView {
         match event {
             Event::Refs(refs) => self.history.refs = refs,
             Event::Append(chunks) => self.history.chunks.extend(chunks),
-            Event::Replace(chunks) => self.replace_rows(chunks),
+            Event::Replace(chunks) => self.change_rows(|this| this.history.chunks = chunks),
             Event::Finished => {
                 self.state = LoadState::Finished;
+                self.update_overview();
                 if let Some(bench) = &mut self.bench {
                     bench.loaded = Some(self.started.elapsed());
                 }
@@ -163,10 +182,13 @@ impl HistoryView {
                 match result {
                     Ok(update) => {
                         if let Some(update) = update {
-                            this.history.refs = update.refs;
-                            if let Some(chunks) = update.chunks {
-                                this.replace_rows(chunks);
-                            }
+                            this.change_rows(|this| {
+                                this.history.refs = update.refs;
+                                if let Some(chunks) = update.chunks {
+                                    this.history.chunks = chunks;
+                                }
+                                this.update_overview();
+                            });
                         }
                         if this.repo.is_none() {
                             this.repo = Repository::discover(&this.path).ok();
@@ -183,17 +205,83 @@ impl HistoryView {
         .detach();
     }
 
-    /// 行を並べ直しても、いま見ているコミットが同じ位置に残るようにする。
-    fn replace_rows(&mut self, chunks: Vec<Arc<Chunk>>) {
+    /// いま並べている行
+    fn shown(&self) -> &History {
+        match self.mode {
+            ViewMode::Full => &self.history,
+            ViewMode::Overview => &self.overview.rows,
+        }
+    }
+
+    fn update_overview(&mut self) {
+        self.overview = match (self.mode, &self.state) {
+            // 分岐元かどうかは、すべての子が揃うまで決まらない
+            (ViewMode::Full, _) | (_, LoadState::Loading) => Overview::default(),
+            (ViewMode::Overview, _) => Overview::new(&self.history, &self.history.refs.tips),
+        };
+    }
+
+    fn set_mode(&mut self, mode: ViewMode, cx: &mut Context<Self>) {
+        if self.mode == mode {
+            return;
+        }
+        self.change_rows(|this| {
+            this.mode = mode;
+            this.update_overview();
+        });
+        cx.emit(ModeChanged(mode));
+        cx.notify();
+    }
+
+    /// 行を入れ替えても、いま見ているコミットが同じ位置に残るようにする。
+    fn change_rows(&mut self, change: impl FnOnce(&mut Self)) {
         let handle = self.scroll.0.borrow().base_handle.clone();
         let mut offset = handle.offset();
         let top = (-offset.y / px(ROW_HEIGHT)).max(0.) as usize;
-        let anchor = (top > 0 && top < self.history.len()).then(|| self.history.oid(top));
-        self.history.chunks = chunks;
-        if let Some(row) = anchor.and_then(|oid| self.history.row_of(oid)) {
-            offset.y -= px(ROW_HEIGHT) * (row as f32 - top as f32);
+        let height = (handle.bounds().size.height / px(ROW_HEIGHT)) as usize;
+        let old = History { chunks: self.shown().chunks.clone(), ..Default::default() };
+        change(self);
+
+        let new = self.shown();
+        let visible = top..(top + height).min(old.len());
+        // 選択中のコミットが見えていれば、それを優先する
+        let selected = self.selected.and_then(|oid| {
+            let row = visible.clone().find(|row| old.oid(*row) == oid)?;
+            Some((row, new.row_of(oid)?))
+        });
+        let anchor = selected.or_else(|| {
+            // 先頭を見ていたなら、先頭のままにする
+            let first = (top > 0 && top < old.len()).then(|| old.oid(top))?;
+            new.row_of(first).map(|row| (top, row)).or_else(|| {
+                // 省かれて無くなったなら、その下で最初に残っているものに合わせる
+                let rows: HashMap<Oid, usize> = (0..new.len()).map(|row| (new.oid(row), row)).collect();
+                (top..old.len()).find_map(|row| Some((row, *rows.get(&old.oid(row))?)))
+            })
+        });
+        if let Some((from, to)) = anchor {
+            offset.y = (offset.y - px(ROW_HEIGHT) * (to as f32 - from as f32)).min(px(0.));
             handle.set_offset(offset);
         }
+    }
+
+    fn render_mode(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        mode: ViewMode,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let active = self.mode == mode;
+        div()
+            .id(id)
+            .flex_none()
+            .px_2()
+            .rounded_sm()
+            .cursor_pointer()
+            .when(active, |this| this.bg(rgb(0x2f4a6d)))
+            .when(!active, |this| this.text_color(rgb(0xa0a4ab)).hover(|this| this.bg(rgb(0x2f3239))))
+            .on_click(cx.listener(move |this, _, _, cx| this.set_mode(mode, cx)))
+            .child(label)
     }
 
     fn jump_to(&mut self, jump: Jump, cx: &mut Context<Self>) {
@@ -210,7 +298,7 @@ impl HistoryView {
 
     fn try_jump(&mut self) {
         let finished = !matches!(self.state, LoadState::Loading);
-        let Some(last) = self.history.len().checked_sub(1) else {
+        let Some(last) = self.shown().len().checked_sub(1) else {
             if finished {
                 self.jump = None;
             }
@@ -220,7 +308,7 @@ impl HistoryView {
             None => return,
             Some(Jump::Oldest) if finished => last,
             Some(Jump::Oldest) => return,
-            Some(Jump::Commit(oid)) => match self.history.row_of(oid) {
+            Some(Jump::Commit(oid)) => match self.shown().row_of(oid) {
                 Some(row) => row,
                 None => {
                     if finished {
@@ -231,7 +319,7 @@ impl HistoryView {
             },
         };
         self.jump = None;
-        self.selected = Some(self.history.oid(row));
+        self.selected = Some(self.shown().oid(row));
         self.scroll.scroll_to_item_strict(row, ScrollStrategy::Center);
     }
 
@@ -248,6 +336,9 @@ impl HistoryView {
         let waiting = if self.jump.is_some() { "（読み込みが届きしだい移動します）" } else { "" };
         match &self.state {
             LoadState::Loading => format!("読み込み中… {count} コミット{waiting}"),
+            LoadState::Finished if self.mode == ViewMode::Overview => {
+                format!("{count} コミットのうち {} 件を表示", self.overview.kept)
+            }
             LoadState::Finished => format!("{count} コミット"),
             LoadState::Failed(error) => format!("読み込みに失敗しました: {error}（{count} コミットまで表示）"),
         }
@@ -269,20 +360,18 @@ impl HistoryView {
         text
     }
 
-    fn render_rows(
-        &mut self,
-        range: Range<usize>,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Vec<impl IntoElement + use<>> {
+    fn render_rows(&mut self, range: Range<usize>, _: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let gray = rgb(0xa0a4ab);
-        let graphs = graph::rows(&self.history.chunks, range.clone());
+        let graphs = graph::rows(&self.shown().chunks, range.clone());
         range
             .zip(graphs)
             .map(|(row, graph)| {
-                let oid = self.history.oid(row);
+                if let Some(count) = self.overview.skipped.get(row).copied().filter(|count| *count > 0) {
+                    return render_gap(graph, count).into_any_element();
+                }
+                let oid = self.shown().oid(row);
                 let text = self.text(oid);
-                let date = date::format(self.history.time(row));
+                let date = date::format(self.shown().time(row));
                 let refs = self.history.refs.labels.get(&oid).cloned().unwrap_or_default();
                 let selected = self.selected == Some(oid);
                 div()
@@ -302,7 +391,7 @@ impl HistoryView {
                         cx.notify();
                     }))
                     .child(
-                        canvas(|_, _, _| (), move |bounds, _, window, _| paint_graph(&graph, bounds, window))
+                        canvas(|_, _, _| (), move |bounds, _, window, _| paint_graph(&graph, false, bounds, window))
                             .flex_none()
                             .w(px(GRAPH_WIDTH))
                             .h_full(),
@@ -315,6 +404,7 @@ impl HistoryView {
                     .child(div().flex_1().min_w_0().truncate().child(text.summary))
                     .child(div().flex_none().w(px(160.)).truncate().text_color(gray).child(text.author))
                     .child(div().flex_none().w(px(130.)).text_color(gray).child(date))
+                    .into_any_element()
             })
             .collect()
     }
@@ -370,10 +460,48 @@ impl HistoryView {
     }
 }
 
+/// 省いたコミットをまとめた行。縦の 3 点と、その右に数だけを出す。
+fn render_gap(graph: RowGraph, count: u32) -> impl IntoElement {
+    // 幅に収まらない列なら、グラフの右に出す
+    let color = lane_color(graph.node);
+    let (left, label) = match lane_center(graph.node) {
+        Some(center) => (center + 3., count.to_string()),
+        None => (GRAPH_WIDTH, format!("⋮ {count}")),
+    };
+    div().flex().items_center().w_full().h(px(ROW_HEIGHT)).px_2().child(
+        div()
+            .relative()
+            .flex()
+            .flex_none()
+            .items_center()
+            .w(px(GRAPH_WIDTH))
+            .h_full()
+            .child(
+                canvas(|_, _, _| (), move |bounds, _, window, _| paint_graph(&graph, true, bounds, window))
+                    .absolute()
+                    .size_full(),
+            )
+            .child(
+                // 全体の背景と同じ色なので、線に重なったところだけ、線が薄く透けて見える
+                div()
+                    .absolute()
+                    .left(px(left))
+                    .px(px(3.))
+                    .rounded_full()
+                    .bg(rgba(0x1e2025c8))
+                    .text_xs()
+                    .line_height(px(14.))
+                    .whitespace_nowrap()
+                    .text_color(color)
+                    .child(label),
+            ),
+    )
+}
+
 impl Render for HistoryView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.bench_step(window);
-        let list = uniform_list("history", self.history.len(), cx.processor(Self::render_rows))
+        let list = uniform_list("history", self.shown().len(), cx.processor(Self::render_rows))
             .track_scroll(&self.scroll)
             // 待っている間に自分でスクロールしたら、あとから勝手に動かさない
             .on_scroll(cx.listener(|this, _, _, cx| {
@@ -392,6 +520,19 @@ impl Render for HistoryView {
             .text_color(rgb(0xe3e5e8))
             .text_sm()
             .child(list)
-            .child(div().flex_none().px_2().py_1().bg(rgb(0x17191d)).text_xs().child(self.status()))
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_1()
+                    .px_2()
+                    .py_1()
+                    .bg(rgb(0x17191d))
+                    .text_xs()
+                    .child(div().flex_1().min_w_0().truncate().child(self.status()))
+                    .child(self.render_mode("full", "通常", ViewMode::Full, cx))
+                    .child(self.render_mode("overview", "概略", ViewMode::Overview, cx)),
+            )
     }
 }
