@@ -7,8 +7,8 @@ use std::{
 };
 
 use gpui::{
-    ClickEvent, Context, Div, Entity, SharedString, Stateful, Subscription, Window, div, prelude::*, px, rgb,
-    uniform_list,
+    ClickEvent, Context, Div, DragMoveEvent, Entity, SharedString, Stateful, Subscription, Window, div, prelude::*, px,
+    rgb, uniform_list,
 };
 
 use crate::{
@@ -22,8 +22,34 @@ use crate::{
 
 pub const SIDEBAR_WIDTH: f32 = 230.;
 
+/// ドラッグしているリポジトリ。マウスに付いて動く見た目も兼ねる
+#[derive(Clone)]
+struct DraggedRepo {
+    index: usize,
+    name: SharedString,
+}
+
+impl Render for DraggedRepo {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        // ウィンドウの中身とは別に描かれるので、文字の設定を引き継がない
+        div()
+            .font(fonts::ui())
+            .text_sm()
+            .text_color(rgb(0xe3e5e8))
+            .w(px(SIDEBAR_WIDTH))
+            .px_2()
+            .py_1()
+            .rounded_sm()
+            .bg(rgb(0x3a3e46))
+            .opacity(0.85)
+            .child(div().truncate().child(self.name.clone()))
+    }
+}
+
 pub struct AppView {
     repos: RepoList,
+    /// ドラッグ中のリポジトリを離したら入る、すき間の番号。離しても並びが変わらないなら `None`
+    drop_gap: Option<usize>,
     /// 一覧の保存先。`None` なら保存しない
     file: Option<PathBuf>,
     workspaces: Entity<Workspaces>,
@@ -52,6 +78,7 @@ impl AppView {
     ) -> Self {
         let mut this = Self {
             repos: RepoList::default(),
+            drop_gap: None,
             file: config.as_ref().map(|dir| dir.join("repositories.txt")),
             workspaces: cx.new(|_| Workspaces::default()),
             workspaces_file: config.as_ref().map(|dir| dir.join("workspaces.txt")),
@@ -172,6 +199,20 @@ impl AppView {
         self.open_active(cx);
     }
 
+    fn set_drop_gap(&mut self, from: usize, gap: usize, cx: &mut Context<Self>) {
+        self.drop_gap = (gap != from && gap != from + 1).then_some(gap);
+        cx.notify();
+    }
+
+    fn drop_repo(&mut self, dragged: &DraggedRepo, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(gap) = self.drop_gap.take() {
+            self.error = None;
+            self.repos.move_to(dragged.index, gap);
+            self.save();
+        }
+        cx.notify();
+    }
+
     fn remove(&mut self, index: usize, cx: &mut Context<Self>) {
         let was_active = self.repos.active == Some(index);
         self.error = None;
@@ -217,9 +258,14 @@ impl AppView {
         let active = self.repos.active == Some(index);
         let workspaces = self.workspaces.read(cx);
         let workspace = workspaces.containing(path).map(|index| workspaces.items[index].name());
+        let gap = self.drop_gap.filter(|_| cx.has_active_drag());
+        let last = index + 1 == self.repos.paths.len();
+        let line = || div().absolute().left_0().w_full().h(px(2.)).bg(rgb(0x4f9cf9));
+        let dragged = DraggedRepo { index, name: folder_name(path).into() };
         div()
             .id(("repo", index))
             .group("repo")
+            .relative()
             .flex()
             .flex_none()
             .items_center()
@@ -233,6 +279,14 @@ impl AppView {
             .hover(|this| this.bg(rgb(0x2a2d33)))
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, _, cx| this.select(index, cx)))
+            .on_drag(dragged, |dragged, _, _, cx| cx.new(|_| dragged.clone()))
+            .on_drag_move(cx.listener(move |this, event: &DragMoveEvent<DraggedRepo>, _, cx| {
+                if event.bounds.contains(&event.event.position) {
+                    // 行の上半分なら前、下半分なら後ろに入れる
+                    let after = event.event.position.y > event.bounds.center().y;
+                    this.set_drop_gap(event.drag(cx).index, index + usize::from(after), cx);
+                }
+            }))
             .child(
                 div()
                     .flex()
@@ -267,6 +321,8 @@ impl AppView {
                     }))
                     .child("×"),
             )
+            .when(gap == Some(index), |this| this.child(line().top_0()))
+            .when(last && gap == Some(index + 1), |this| this.child(line().bottom_0()))
     }
 
     fn render_branches(&mut self, range: Range<usize>, _: &mut Window, cx: &mut Context<Self>) -> Vec<Stateful<Div>> {
@@ -339,7 +395,24 @@ impl AppView {
             .children(
                 self.error.clone().map(|error| div().px_2().pb_1().text_xs().text_color(rgb(0xf2777a)).child(error)),
             )
-            .child(div().id("repos").flex().flex_col().flex_1().min_h_0().overflow_y_scroll().children(repos))
+            .child(
+                div()
+                    .id("repos")
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    // 行より先に呼ばれる。行の上なら、このあと行が決め直す
+                    .on_drag_move(cx.listener(|this, event: &DragMoveEvent<DraggedRepo>, _, cx| {
+                        let from = event.drag(cx).index;
+                        // 一覧の下の空いたところなら末尾へ。一覧の外なら動かさない
+                        let inside = event.bounds.contains(&event.event.position);
+                        this.set_drop_gap(from, if inside { this.repos.paths.len() } else { from }, cx);
+                    }))
+                    .on_drop(cx.listener(Self::drop_repo))
+                    .children(repos),
+            )
             .child(header("Branch").border_t_1().border_color(rgb(0x2f3239)))
             .child(uniform_list("branches", branch_count, cx.processor(Self::render_branches)).flex_1().min_h_0())
     }

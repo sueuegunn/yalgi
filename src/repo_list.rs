@@ -39,6 +39,20 @@ impl RepoList {
         };
     }
 
+    /// `from` 番目を、いま `gap` 番目の前にあるすき間へ移す。選択中のリポジトリは変えない。
+    pub fn move_to(&mut self, from: usize, gap: usize) {
+        let to = if gap > from { gap - 1 } else { gap };
+        let path = self.paths.remove(from);
+        self.paths.insert(to, path);
+        self.active = self.active.map(|active| {
+            if active == from {
+                return to;
+            }
+            let without = active - usize::from(active > from);
+            without + usize::from(without >= to)
+        });
+    }
+
     pub fn active_path(&self) -> Option<&Path> {
         self.active.map(|index| &*self.paths[index])
     }
@@ -93,6 +107,25 @@ mod tests {
         let mut repos = list(&["a"], Some(0));
         repos.remove(0);
         assert_eq!(repos, RepoList::default());
+    }
+
+    #[test]
+    fn moving_keeps_the_selected_repository() {
+        for (from, gap, expected) in [
+            (0, 3, ["b", "c", "a"]),
+            (2, 0, ["c", "a", "b"]),
+            (0, 2, ["b", "a", "c"]),
+            (1, 1, ["a", "b", "c"]),
+            (1, 2, ["a", "b", "c"]),
+        ] {
+            for active in 0..3 {
+                let mut repos = list(&["a", "b", "c"], Some(active));
+                let selected = repos.active_path().unwrap().to_owned();
+                repos.move_to(from, gap);
+                assert_eq!(repos.paths, list(&expected, None).paths);
+                assert_eq!(repos.active_path(), Some(&*selected));
+            }
+        }
     }
 
     #[test]
