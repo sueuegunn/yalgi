@@ -16,8 +16,6 @@ pub struct Overview {
     pub rows: History,
     /// まとめた行では省いたコミットの数、ほかの行では 0
     pub skipped: Vec<u32>,
-    /// 残したコミットの数
-    pub kept: usize,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -86,7 +84,6 @@ impl Overview {
             if let Some((first, _)) = gap {
                 parents[0] = first;
             }
-            this.kept += 1;
             this.skipped.push(0);
             this.rows.chunks.extend(builder.push(chunk.oids[row], chunk.times[row], id, &parents));
             // 省いたコミットの子は 1 つだけなので、その子のすぐ下に置いても順序は崩れない
@@ -128,7 +125,6 @@ mod tests {
         let (ids, overview) = overview(&[&[1], &[2], &[3], &[4, 5], &[6], &[7], &[7], &[8], &[]], &[0]);
         assert_eq!(ids, [0, 1, 3, 4, 5, 7, 8]);
         assert_eq!(overview.skipped, [0, 2, 0, 2, 0, 0, 0]);
-        assert_eq!(overview.kept, 5);
         let rows = graph::rows(&overview.rows.chunks, 0..7, None);
         assert_eq!((rows[2].node, &rows[2].outgoing[..]), (0, &[0, 1][..]));
         // まとめた行は、自分の列をまっすぐ通る

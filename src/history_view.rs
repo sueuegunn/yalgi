@@ -32,6 +32,8 @@ const NAME_SIZE: f32 = 12.;
 /// 行の左右の余白と、グラフと文字の間隔
 const ROW_PADDING: f32 = 8.;
 const ROW_GAP: f32 = 8.;
+const AUTHOR_WIDTH: f32 = 160.;
+const DATE_WIDTH: f32 = 130.;
 /// 幹として扱うブランチ
 const TRUNK_NAMES: [&str; 5] = ["main", "master", "origin/HEAD", "origin/main", "origin/master"];
 /// 選択中のブランチ名の色
@@ -376,24 +378,32 @@ impl HistoryView {
         }
     }
 
-    fn render_mode(
-        &self,
-        id: &'static str,
-        label: &'static str,
-        mode: ViewMode,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
-        let active = self.mode == mode;
+    /// どちらか一方だけを選べる、表示の切り替え
+    fn render_modes(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let modes = [("default", ViewMode::Full), ("abstract", ViewMode::Overview)];
         div()
-            .id(id)
+            .flex()
             .flex_none()
-            .px_2()
-            .rounded_sm()
-            .cursor_pointer()
-            .when(active, |this| this.bg(rgb(0x2f4a6d)))
-            .when(!active, |this| this.text_color(rgb(0xa0a4ab)).hover(|this| this.bg(rgb(0x2f3239))))
-            .on_click(cx.listener(move |this, _, _, cx| this.set_mode(mode, cx)))
-            .child(label)
+            .p(px(2.))
+            .gap(px(2.))
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(0x3a3e46))
+            .bg(rgb(BACKGROUND))
+            .children(modes.map(|(label, mode)| {
+                let active = self.mode == mode;
+                div()
+                    .id(label)
+                    .flex()
+                    .justify_center()
+                    .w(px(64.))
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .when(active, |this| this.bg(rgb(0x2f4a6d)))
+                    .when(!active, |this| this.text_color(rgb(0xa0a4ab)).hover(|this| this.bg(rgb(0x2a2d33))))
+                    .on_click(cx.listener(move |this, _, _, cx| this.set_mode(mode, cx)))
+                    .child(label)
+            }))
     }
 
     fn jump_to(&mut self, jump: Jump, cx: &mut Context<Self>) {
@@ -447,16 +457,13 @@ impl HistoryView {
         }
     }
 
+    /// 読み込みの途中と失敗だけを知らせる。
     fn status(&self) -> String {
-        let count = self.history.len();
-        let waiting = if self.jump.is_some() { "（読み込みが届きしだい移動します）" } else { "" };
         match &self.state {
-            LoadState::Loading => format!("読み込み中… {count} コミット{waiting}"),
-            LoadState::Finished if self.mode == ViewMode::Overview => {
-                format!("{count} コミットのうち {} 件を表示", self.overview.kept)
-            }
-            LoadState::Finished => format!("{count} コミット"),
-            LoadState::Failed(error) => format!("読み込みに失敗しました: {error}（{count} コミットまで表示）"),
+            LoadState::Loading if self.jump.is_some() => "読み込み中…（届きしだい移動します）".into(),
+            LoadState::Loading => "読み込み中…".into(),
+            LoadState::Finished => String::new(),
+            LoadState::Failed(error) => format!("読み込みに失敗しました: {error}（途中まで表示）"),
         }
     }
 
@@ -560,8 +567,16 @@ impl HistoryView {
                         .h_full(),
                 )
                 .child(div().flex_1().min_w_0().truncate().opacity(opacity).child(text.summary))
-                .child(div().flex_none().w(px(160.)).truncate().opacity(opacity).text_color(gray).child(text.author))
-                .child(div().flex_none().w(px(130.)).opacity(opacity).text_color(gray).child(date))
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(AUTHOR_WIDTH))
+                        .truncate()
+                        .opacity(opacity)
+                        .text_color(gray)
+                        .child(text.author),
+                )
+                .child(div().flex_none().w(px(DATE_WIDTH)).opacity(opacity).text_color(gray).child(date))
                 .into_any_element()
             })
             .collect()
@@ -616,6 +631,29 @@ impl HistoryView {
             self.state = LoadState::Failed(format!("計測結果を書けませんでした: {error}"));
         }
     }
+}
+
+/// 列の見出し。列の幅と間隔は、コミットの行と揃える。
+fn render_header() -> impl IntoElement {
+    // 列の境目は、列どうしの間隔の真ん中に引く
+    let divider = || div().absolute().left(px(-ROW_GAP / 2.)).top_0().h_full().w(px(1.)).bg(rgb(0x3a3e46));
+    let column = |label: &'static str| div().relative().flex().items_center().h_full().child(label);
+    div()
+        .flex()
+        .flex_none()
+        .w_full()
+        .h(px(ROW_HEIGHT))
+        .px(px(ROW_PADDING))
+        .gap(px(ROW_GAP))
+        .bg(rgb(0x17191d))
+        .border_b_1()
+        .border_color(rgb(0x3a3e46))
+        .text_xs()
+        .text_color(rgb(0xa0a4ab))
+        .child(column("グラフ").flex_none().w(px(GRAPH_WIDTH)))
+        .child(column("コミット").flex_1().min_w_0().child(divider()))
+        .child(column("作者").flex_none().w(px(AUTHOR_WIDTH)).child(divider()))
+        .child(column("日時").flex_none().w(px(DATE_WIDTH)).child(divider()))
 }
 
 /// 省いたコミットをまとめた行。縦の 3 点と、その右に数だけを出す。
@@ -678,6 +716,7 @@ impl Render for HistoryView {
             .bg(rgb(BACKGROUND))
             .text_color(rgb(0xe3e5e8))
             .text_sm()
+            .child(render_header())
             .child(list)
             .child(
                 div()
@@ -690,8 +729,7 @@ impl Render for HistoryView {
                     .bg(rgb(0x17191d))
                     .text_xs()
                     .child(div().flex_1().min_w_0().truncate().child(self.status()))
-                    .child(self.render_mode("full", "通常", ViewMode::Full, cx))
-                    .child(self.render_mode("overview", "概略", ViewMode::Overview, cx)),
+                    .child(self.render_modes(cx)),
             )
     }
 }
