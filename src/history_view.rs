@@ -19,7 +19,7 @@ use crate::{
     date_field::{DateField, Submitted},
     graph::{self, CHUNK_ROWS, Chunk},
     graph_paint::{GRAPH_WIDTH, paint_graph},
-    history::{self, Event, History},
+    history::{self, Branch, Event, History, Refs},
 };
 
 const ROW_HEIGHT: f32 = 24.;
@@ -35,6 +35,7 @@ struct RowText {
 #[derive(Clone, Copy)]
 enum Jump {
     Oldest,
+    Commit(Oid),
     Time(i64),
 }
 
@@ -56,6 +57,9 @@ struct Bench {
 }
 
 pub struct HistoryView {
+    path: PathBuf,
+    /// 変更を確認している最中か
+    refreshing: bool,
     repo: Option<Repository>,
     history: History,
     state: LoadState,
@@ -73,9 +77,10 @@ impl HistoryView {
     pub fn new(path: PathBuf, started: Instant, bench: Option<PathBuf>, cx: &mut Context<Self>) -> Self {
         let repo = Repository::discover(&path).ok();
         let (sender, mut events) = mpsc::unbounded();
+        let load_path = path.clone();
         let task = cx
             .background_executor()
-            .spawn(async move { history::load(&path, &mut |event| sender.unbounded_send(event).is_ok()) });
+            .spawn(async move { history::load(&load_path, &mut |event| sender.unbounded_send(event).is_ok()) });
         cx.spawn(async move |this, cx| {
             while let Some(event) = events.next().await {
                 if this.update(cx, |this, cx| this.on_event(event, cx)).is_err() {
@@ -104,6 +109,8 @@ impl HistoryView {
         .detach();
 
         Self {
+            path,
+            refreshing: false,
             repo,
             history: History::default(),
             state: LoadState::Loading,
@@ -140,6 +147,54 @@ impl HistoryView {
         }
         self.try_jump();
         cx.notify();
+    }
+
+    pub fn branches(&self) -> &[Branch] {
+        &self.history.refs.branches
+    }
+
+    pub fn show_commit(&mut self, oid: Oid, cx: &mut Context<Self>) {
+        self.jump_to(Jump::Commit(oid), cx);
+    }
+
+    /// 外で変更されていないか裏で確認し、変わっていれば読み直す。
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        if self.refreshing || self.bench.is_some() || matches!(self.state, LoadState::Loading) {
+            return;
+        }
+        self.refreshing = true;
+        let path = self.path.clone();
+        // 前回失敗していたら行が揃っていないので、必ず全体を読み直す
+        let known = match self.state {
+            LoadState::Failed(_) => Refs::default(),
+            _ => self.history.refs.clone(),
+        };
+        let task = cx.background_executor().spawn(async move { history::check_update(&path, &known) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                this.refreshing = false;
+                match result {
+                    Ok(update) => {
+                        if let Some(update) = update {
+                            this.history.refs = update.refs;
+                            if let Some(chunks) = update.chunks {
+                                this.replace_rows(chunks);
+                            }
+                        }
+                        if this.repo.is_none() {
+                            this.repo = Repository::discover(&this.path).ok();
+                            this.texts.clear();
+                        }
+                        this.state = LoadState::Finished;
+                    }
+                    Err(error) => this.state = LoadState::Failed(error.message().to_owned()),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// 行を並べ直しても、いま見ているコミットが同じ位置に残るようにする。
@@ -179,6 +234,15 @@ impl HistoryView {
             None => return,
             Some(Jump::Oldest) if finished => last,
             Some(Jump::Oldest) => return,
+            Some(Jump::Commit(oid)) => match self.history.row_of(oid) {
+                Some(row) => row,
+                None => {
+                    if finished {
+                        self.jump = None;
+                    }
+                    return;
+                }
+            },
             Some(Jump::Time(time)) => {
                 let row = self.history.row_at_time(time);
                 // 日時の順は多少前後するので、余裕を持って先まで読めてから決める
@@ -241,7 +305,7 @@ impl HistoryView {
                 let oid = self.history.oid(row);
                 let text = self.text(oid);
                 let date = date::format(self.history.time(row));
-                let refs = self.history.refs.get(&oid).cloned().unwrap_or_default();
+                let refs = self.history.refs.labels.get(&oid).cloned().unwrap_or_default();
                 let selected = self.selected == Some(oid);
                 div()
                     .id(row)

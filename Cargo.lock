@@ -5749,6 +5749,7 @@ name = "yalgi"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "dirs",
  "futures",
  "git2",
  "gpui",

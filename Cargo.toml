@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 chrono = { version = "0.4.46", default-features = false, features = ["clock"] }
+dirs = "6"
 futures = { version = "0.3", default-features = false, features = ["std"] }
 git2 = { version = "0.22.0", default-features = false }
 gpui = "0.3.0"

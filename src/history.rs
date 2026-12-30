@@ -20,7 +20,23 @@ use crate::graph::{CHUNK_ROWS, Chunk, ChunkBuilder, MISSING_PARENT, row_count};
 /// 読み込んだぶんを画面へ渡す間隔
 const EMIT_INTERVAL: Duration = Duration::from_millis(100);
 
-pub type Refs = HashMap<Oid, Vec<String>>;
+/// ブランチやタグなど、コミットを指す名前
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Refs {
+    /// コミットごとの名前。すべてのコミットは、このどれかから辿り着ける
+    pub labels: HashMap<Oid, Vec<String>>,
+    /// ローカルブランチ。最近コミットされた順
+    pub branches: Vec<Branch>,
+    shallow: HashSet<Oid>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Branch {
+    pub name: String,
+    pub oid: Oid,
+    time: i64,
+    pub current: bool,
+}
 
 pub enum Event {
     Refs(Refs),
@@ -90,22 +106,57 @@ pub fn commit_info(repo: &Repository, oid: Oid) -> Result<CommitInfo, git2::Erro
 
 pub fn load(path: &Path, emit: Emit) -> Result<(), git2::Error> {
     let repo = Repository::discover(path)?;
-    let (tips, refs) = read_refs(&repo)?;
-    if !emit(Event::Refs(refs)) {
+    let refs = read_refs(&repo)?;
+    if !emit(Event::Refs(refs.clone())) {
         return Ok(());
     }
-    let shallow = read_shallow(&repo);
-    let odb = repo.odb()?;
-    walk(&tips, |oid| read_header(&odb, &shallow, oid), emit)
+    walk_repo(&repo, &refs, emit)
 }
 
-fn read_refs(repo: &Repository) -> Result<(Vec<Oid>, Refs), git2::Error> {
-    let mut tips = Vec::new();
-    let mut refs = Refs::new();
+pub struct Update {
+    pub refs: Refs,
+    /// 新しい全行。コミットの顔ぶれが変わっていなければ `None`
+    pub chunks: Option<Vec<Arc<Chunk>>>,
+}
+
+/// `known` を読んだときから変わったものを返す。何も変わっていなければ `None`。
+pub fn check_update(path: &Path, known: &Refs) -> Result<Option<Update>, git2::Error> {
+    let repo = Repository::discover(path)?;
+    let refs = read_refs(&repo)?;
+    if refs == *known {
+        return Ok(None);
+    }
+    let same_tips =
+        refs.labels.len() == known.labels.len() && refs.labels.keys().all(|it| known.labels.contains_key(it));
+    if same_tips && refs.shallow == known.shallow {
+        return Ok(Some(Update { refs, chunks: None }));
+    }
+    let mut all = Vec::new();
+    walk_repo(&repo, &refs, &mut |event| {
+        match event {
+            Event::Append(chunks) => all.extend(chunks),
+            Event::Replace(chunks) => all = chunks,
+            Event::Refs(_) | Event::Finished => {}
+        }
+        true
+    })?;
+    Ok(Some(Update { refs, chunks: Some(all) }))
+}
+
+fn walk_repo(repo: &Repository, refs: &Refs, emit: Emit) -> Result<(), git2::Error> {
+    let odb = repo.odb()?;
+    // 同じ日時のコミットの並びが、読むたびに変わらないようにする
+    let mut tips: Vec<Oid> = refs.labels.keys().copied().collect();
+    tips.sort();
+    walk(&tips, |oid| read_header(&odb, &refs.shallow, oid), emit)
+}
+
+fn read_refs(repo: &Repository) -> Result<Refs, git2::Error> {
+    let mut refs = Refs { shallow: read_shallow(repo), ..Default::default() };
     // コミットがまだないリポジトリでは HEAD を解決できない
-    if let Ok(head) = repo.head().and_then(|head| head.peel_to_commit()) {
-        tips.push(head.id());
-        refs.entry(head.id()).or_default().push("HEAD".into());
+    let head = repo.head().ok();
+    if let Some(commit) = head.as_ref().and_then(|head| head.peel_to_commit().ok()) {
+        refs.labels.entry(commit.id()).or_default().push("HEAD".into());
     }
     for reference in repo.references()?.flatten() {
         if !(reference.is_branch() || reference.is_remote() || reference.is_tag()) {
@@ -113,11 +164,19 @@ fn read_refs(repo: &Repository) -> Result<(Vec<Oid>, Refs), git2::Error> {
         }
         // blob を指すタグなど、コミットに辿り着かない参照は飛ばす
         let Ok(commit) = reference.peel_to_commit() else { continue };
-        tips.push(commit.id());
         let name = String::from_utf8_lossy(reference.shorthand_bytes()).into_owned();
-        refs.entry(commit.id()).or_default().push(name);
+        if reference.is_branch() {
+            refs.branches.push(Branch {
+                name: name.clone(),
+                oid: commit.id(),
+                time: commit.time().seconds(),
+                current: head.as_ref().is_some_and(|head| head.name_bytes() == reference.name_bytes()),
+            });
+        }
+        refs.labels.entry(commit.id()).or_default().push(name);
     }
-    Ok((tips, refs))
+    refs.branches.sort_by(|a, b| b.time.cmp(&a.time).then_with(|| a.name.cmp(&b.name)));
+    Ok(refs)
 }
 
 /// shallow clone の境界。ここから先の親は `git log` と同じく無いものとして扱う。
@@ -501,7 +560,24 @@ mod tests {
         let order: Vec<Oid> = (0..history.len()).map(|row| history.oid(row)).collect();
         assert_eq!(order, [merge.id(), right.id(), left.id(), base.id()]);
         assert_eq!(history.time(1), 120);
-        assert_eq!(history.refs[&merge.id()], ["work"]);
+        assert_eq!(history.refs.labels[&merge.id()], ["work"]);
+
+        // 変更がなければ何も返さない
+        assert!(check_update(&dir, &history.refs).unwrap().is_none());
+        // ブランチが増えても、コミットが同じなら行は読み直さない
+        repo.reference("refs/heads/another", merge.id(), true, "").unwrap();
+        repo.set_head("refs/heads/another").unwrap();
+        let update = check_update(&dir, &history.refs).unwrap().unwrap();
+        assert!(update.chunks.is_none());
+        let branches: Vec<_> = update.refs.branches.iter().map(|it| (&*it.name, it.current)).collect();
+        assert_eq!(branches, [("another", true), ("work", false)]);
+        // コミットが増えたら、全行を返す
+        let newer = commit(240, "newer", &[&merge]);
+        repo.reference("refs/heads/work", newer.id(), true, "").unwrap();
+        let update = check_update(&dir, &update.refs).unwrap().unwrap();
+        assert_eq!(update.refs.branches[0].oid, newer.id());
+        assert_eq!(row_count(&update.chunks.unwrap()), 5);
+        repo.reference("refs/heads/work", merge.id(), true, "").unwrap();
         let info = commit_info(&repo, merge.id()).unwrap();
         assert_eq!((&*info.summary, &*info.author), ("日本語の件名", "山田"));
 

@@ -6,23 +6,25 @@ mod graph;
 mod graph_paint;
 mod history;
 mod history_view;
+mod repo_list;
+mod workspace;
 
 use std::{path::PathBuf, time::Instant};
 
 use gpui::{App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px, size};
-use history_view::HistoryView;
+use workspace::Workspace;
 
-/// 使い方: `yalgi [リポジトリのパス] [--bench 結果の出力先]`
+/// 使い方: `yalgi [一覧に追加して開くリポジトリのパス] [--bench 結果の出力先]`
 fn main() {
     let started = Instant::now();
-    let mut path = PathBuf::from(".");
+    let mut path = None;
     let mut bench = None;
     let mut args = std::env::args_os().skip(1);
     while let Some(arg) = args.next() {
         if arg == "--bench" {
             bench = args.next().map(PathBuf::from);
         } else {
-            path = arg.into();
+            path = Some(PathBuf::from(arg));
         }
     }
 
@@ -34,13 +36,13 @@ fn main() {
         let bounds = Bounds::centered(None, size(px(1200.), px(800.)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
-            titlebar: Some(TitlebarOptions {
-                title: Some(format!("yalgi - {}", path.display()).into()),
-                ..Default::default()
-            }),
+            titlebar: Some(TitlebarOptions { title: Some("yalgi".into()), ..Default::default() }),
             ..Default::default()
         };
-        cx.open_window(options, move |_, cx| cx.new(|cx| HistoryView::new(path, started, bench, cx))).detach();
+        // 計測では、普段使っている一覧を読みも書きもしない
+        let file = if bench.is_some() { None } else { repo_list::default_file() };
+        cx.open_window(options, move |window, cx| cx.new(|cx| Workspace::new(file, path, started, bench, window, cx)))
+            .detach();
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();
