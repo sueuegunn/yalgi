@@ -1,0 +1,57 @@
+# v から始まるタグを push すると、Windows の配布用ファイルを作り、下書きのリリースに置く。
+# 公開は GitHub の画面で下書きを確かめてから手で行う。
+# 使う Action はコミットのハッシュで固定する（タグを書き換えられても中身が変わらないように）。
+name: リリース
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: タグと Cargo.toml のバージョンが同じか確かめる
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | tr -d '\r' | head -1)
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::タグ $GITHUB_REF_NAME と Cargo.toml の $version が違う"
+            exit 1
+          fi
+
+      # 変更点は docs/release-notes/<タグ>.md に書く。なければここで止めて、書き忘れを防ぐ
+      - name: リリースノートを組み立てる
+        run: |
+          notes="docs/release-notes/$GITHUB_REF_NAME.md"
+          if [ ! -s "$notes" ]; then
+            echo "::error::$notes がない"
+            exit 1
+          fi
+          { cat "$notes"; echo; cat docs/release-notes/common.md; } > notes.md
+
+      # 版と部品は rust-toolchain.toml に書いてある
+      - run: rustup toolchain install
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+
+      - name: 配布用の zip を作る
+        run: 7z a "yalgi_${GITHUB_REF_NAME}_windows_x64.zip" ./target/release/yalgi.exe
+
+      # 流し直したときは、すでにある下書きのファイルを置き換える
+      - name: 下書きのリリースに置く
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1 ||
+            gh release create "$GITHUB_REF_NAME" --verify-tag --draft --title "yalgi $GITHUB_REF_NAME" --notes-file notes.md
+          gh release upload "$GITHUB_REF_NAME" "yalgi_${GITHUB_REF_NAME}_windows_x64.zip" --clobber
