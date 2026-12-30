@@ -24,23 +24,39 @@ pub fn lane_color(lane: u16) -> Hsla {
     rgb(LANE_COLORS[usize::from(lane) % LANE_COLORS.len()]).into()
 }
 
-/// `gap` なら、コミットの点の代わりに、省略を表す縦の 3 点を描く。
-pub fn paint_graph(graph: &RowGraph, gap: bool, bounds: Bounds<Pixels>, window: &mut Window) {
-    // 線と点は画面の画素に丸めて描かれる。丸めたあとも中心が揃うように、先に画素単位で決めておく
-    let scale = window.scale_factor();
-    let device = |value: f32| px((value * scale).round() / scale);
-    let line = device(LINE_WIDTH);
-    let xs: [Pixels; MAX_VISIBLE_LANES as usize] = std::array::from_fn(|lane| {
+fn to_device(value: f32, scale: f32) -> Pixels {
+    px((value * scale).round() / scale)
+}
+
+/// 線の太さと、各列の中心。
+///
+/// 線と点は画面の画素に丸めて描かれる。丸めたあとも中心が揃うように、先に画素単位で決めておく。
+fn lane_positions(bounds: Bounds<Pixels>, window: &Window) -> (Pixels, [Pixels; MAX_VISIBLE_LANES as usize]) {
+    let line = to_device(LINE_WIDTH, window.scale_factor());
+    let xs = std::array::from_fn(|lane| {
         window.pixel_snap(bounds.left() + px(LANE_WIDTH * (lane as f32 + 0.5)) - line / 2.) + line / 2.
     });
-    let x = |lane: u16| xs[usize::from(lane)];
-    let (top, middle, bottom) = (bounds.top(), bounds.center().y, bounds.bottom());
-    let visible = |lane: &&u16| **lane < MAX_VISIBLE_LANES;
+    (line, xs)
+}
 
-    for &lane in graph.passing.iter().filter(visible) {
-        let area = Bounds::new(point(x(lane) - line / 2., top), size(line, bounds.size.height));
-        window.paint_quad(fill(area, lane_color(lane)));
+/// 上端から下端まで素通りする線だけを描く。
+pub fn paint_lines(lanes: &[u16], bounds: Bounds<Pixels>, window: &mut Window) {
+    let (line, xs) = lane_positions(bounds, window);
+    for &lane in lanes.iter().filter(|lane| **lane < MAX_VISIBLE_LANES) {
+        let origin = point(xs[usize::from(lane)] - line / 2., bounds.top());
+        window.paint_quad(fill(Bounds::new(origin, size(line, bounds.size.height)), lane_color(lane)));
     }
+}
+
+/// `gap` なら、コミットの点の代わりに、省略を表す縦の 3 点を描く。
+pub fn paint_graph(graph: &RowGraph, gap: bool, bounds: Bounds<Pixels>, window: &mut Window) {
+    let (line, xs) = lane_positions(bounds, window);
+    let x = |lane: u16| xs[usize::from(lane)];
+    let scale = window.scale_factor();
+    let device = |value: f32| to_device(value, scale);
+    let (top, middle, bottom) = (bounds.top(), bounds.center().y, bounds.bottom());
+
+    paint_lines(&graph.passing, bounds, window);
     if graph.node >= MAX_VISIBLE_LANES {
         return;
     }

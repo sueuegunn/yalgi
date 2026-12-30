@@ -19,7 +19,7 @@ use crate::{
     workspace::{Workspaces, folder_name},
 };
 
-const SIDEBAR_WIDTH: f32 = 230.;
+pub const SIDEBAR_WIDTH: f32 = 230.;
 
 pub struct AppView {
     repos: RepoList,

@@ -7,6 +7,7 @@ mod graph;
 mod graph_paint;
 mod history;
 mod history_view;
+mod lines;
 mod overview;
 mod repo_list;
 mod settings;
@@ -40,6 +41,8 @@ fn main() {
     gpui_platform::application().run(move |cx: &mut App| {
         let bounds = Bounds::centered(None, size(px(1200.), px(800.)), cx);
         let options = WindowOptions {
+            // これより狭いと、コミットメッセージがほとんど読めない
+            window_min_size: Some(size(px(960.), px(480.))),
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(TitlebarOptions { title: Some("yalgi".into()), ..Default::default() }),
             ..Default::default()

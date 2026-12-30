@@ -9,20 +9,29 @@ use std::{
 use futures::{StreamExt as _, channel::mpsc};
 use git2::{Oid, Repository};
 use gpui::{
-    AnyElement, Context, EventEmitter, FocusHandle, KeyDownEvent, ScrollStrategy, SharedString,
+    AnyElement, App, Context, EventEmitter, FocusHandle, KeyDownEvent, ScrollStrategy, SharedString, TextStyle,
     UniformListScrollHandle, Window, canvas, div, prelude::*, px, rgb, rgba, uniform_list,
 };
 
 use crate::{
+    app_view::SIDEBAR_WIDTH,
     date,
     graph::{self, RowGraph},
-    graph_paint::{GRAPH_WIDTH, lane_center, lane_color, paint_graph},
+    graph_paint::{GRAPH_WIDTH, lane_center, lane_color, paint_graph, paint_lines},
     history::{self, Branch, Event, History, Refs},
+    lines::{self, Line, Lines},
     overview::Overview,
     settings::ViewMode,
 };
 
 const ROW_HEIGHT: f32 = 24.;
+/// 名前の左右の余白と、名前どうしの間隔
+const NAME_PADDING: f32 = 4.;
+const NAME_GAP: f32 = 4.;
+const NAME_SIZE: f32 = 12.;
+/// 行の左右の余白と、グラフと文字の間隔
+const ROW_PADDING: f32 = 8.;
+const ROW_GAP: f32 = 8.;
 const INFO_CACHE_LIMIT: usize = 1000;
 
 #[derive(Clone)]
@@ -64,6 +73,12 @@ pub struct HistoryView {
     mode: ViewMode,
     /// 概略モードで並べる行。読み込みが終わるまでと、通常モードの間は空
     overview: Overview,
+    lines: Lines,
+    /// 名前を並べられる幅。まだ描いていなければ 0
+    names_width: f32,
+    /// 名前の付いたコミットごとに、名前を並べる各行がどこで終わるか
+    name_ends: HashMap<Oid, Vec<usize>>,
+    char_widths: HashMap<char, f32>,
     state: LoadState,
     selected: Option<Oid>,
     jump: Option<Jump>,
@@ -103,7 +118,7 @@ impl HistoryView {
                 this.update(cx, |this, cx| {
                     this.state = LoadState::Failed(error.message().to_owned());
                     this.jump = None;
-                    this.update_overview();
+                    this.change_rows(Self::update_overview);
                     cx.notify();
                 })
                 .ok();
@@ -118,6 +133,10 @@ impl HistoryView {
             history: History::default(),
             mode,
             overview: Overview::default(),
+            lines: Lines::default(),
+            names_width: 0.,
+            name_ends: HashMap::new(),
+            char_widths: HashMap::new(),
             state: LoadState::Loading,
             selected: None,
             jump: None,
@@ -139,12 +158,20 @@ impl HistoryView {
 
     fn on_event(&mut self, event: Event, cx: &mut Context<Self>) {
         match event {
-            Event::Refs(refs) => self.history.refs = refs,
-            Event::Append(chunks) => self.history.chunks.extend(chunks),
+            Event::Refs(refs) => {
+                self.history.refs = refs;
+                self.name_ends = self.wrap_names(cx);
+            }
+            Event::Append(chunks) => {
+                self.history.chunks.extend(chunks);
+                self.extend_lines();
+            }
             Event::Replace(chunks) => self.change_rows(|this| this.history.chunks = chunks),
             Event::Finished => {
                 self.state = LoadState::Finished;
-                self.update_overview();
+                if self.mode == ViewMode::Overview {
+                    self.change_rows(Self::update_overview);
+                }
                 if let Some(bench) = &mut self.bench {
                     bench.loaded = Some(self.started.elapsed());
                 }
@@ -184,6 +211,7 @@ impl HistoryView {
                         if let Some(update) = update {
                             this.change_rows(|this| {
                                 this.history.refs = update.refs;
+                                this.name_ends = this.wrap_names(cx);
                                 if let Some(chunks) = update.chunks {
                                     this.history.chunks = chunks;
                                 }
@@ -233,6 +261,51 @@ impl HistoryView {
         cx.notify();
     }
 
+    /// 名前が途中で切れないように、幅に合わせて行に分ける。
+    fn wrap_names(&mut self, cx: &App) -> HashMap<Oid, Vec<usize>> {
+        let max = if self.names_width > 0. { self.names_width } else { f32::INFINITY };
+        let text_system = cx.text_system();
+        let font = text_system.resolve_font(&TextStyle::default().font());
+        let char_widths = &mut self.char_widths;
+        let mut measure = |name: &String| {
+            let text: f32 = name
+                .chars()
+                .map(|c| {
+                    *char_widths.entry(c).or_insert_with(|| text_system.layout_width(font, px(NAME_SIZE), c).into())
+                })
+                .sum();
+            text.ceil() + 1. + NAME_PADDING * 2.
+        };
+        let labels = &self.history.refs.labels;
+        labels.iter().map(|(oid, names)| (*oid, lines::wrap(names.iter().map(&mut measure), NAME_GAP, max))).collect()
+    }
+
+    /// ウィンドウの幅が変わったら、名前を並べ直す。
+    fn fit_names(&mut self, window: &Window, cx: &App) {
+        let width = f32::from(window.viewport_size().width) - SIDEBAR_WIDTH - GRAPH_WIDTH - ROW_PADDING * 2. - ROW_GAP;
+        let width = width.max(1.);
+        if self.names_width == width {
+            return;
+        }
+        self.names_width = width;
+        let name_ends = self.wrap_names(cx);
+        if name_ends != self.name_ends {
+            self.change_rows(|this| this.name_ends = name_ends);
+        }
+    }
+
+    /// 増えたコミットのぶん、画面の行を増やす。
+    fn extend_lines(&mut self) {
+        let mut lines = std::mem::take(&mut self.lines);
+        let shown = self.shown();
+        let is_gap = |row: usize| self.overview.skipped.get(row).is_some_and(|count| *count > 0);
+        lines.extend(shown.len(), |row| match self.name_ends.get(&shown.oid(row)) {
+            Some(ends) if !is_gap(row) => ends.len(),
+            _ => 0,
+        });
+        self.lines = lines;
+    }
+
     /// 行を入れ替えても、いま見ているコミットが同じ位置に残るようにする。
     fn change_rows(&mut self, change: impl FnOnce(&mut Self)) {
         let handle = self.scroll.0.borrow().base_handle.clone();
@@ -240,26 +313,30 @@ impl HistoryView {
         let top = (-offset.y / px(ROW_HEIGHT)).max(0.) as usize;
         let height = (handle.bounds().size.height / px(ROW_HEIGHT)) as usize;
         let old = History { chunks: self.shown().chunks.clone(), ..Default::default() };
+        let old_lines = std::mem::take(&mut self.lines);
         change(self);
+        self.lines = Lines::default();
+        self.extend_lines();
 
         let new = self.shown();
-        let visible = top..(top + height).min(old.len());
         // 選択中のコミットが見えていれば、それを優先する
         let selected = self.selected.and_then(|oid| {
-            let row = visible.clone().find(|row| old.oid(*row) == oid)?;
+            let mut visible = (top..(top + height).min(old_lines.len())).map(|line| old_lines.at(line).row());
+            let row = visible.find(|row| old.oid(*row) == oid)?;
             Some((row, new.row_of(oid)?))
         });
         let anchor = selected.or_else(|| {
             // 先頭を見ていたなら、先頭のままにする
-            let first = (top > 0 && top < old.len()).then(|| old.oid(top))?;
-            new.row_of(first).map(|row| (top, row)).or_else(|| {
+            let top = (top > 0 && top < old_lines.len()).then(|| old_lines.at(top).row())?;
+            new.row_of(old.oid(top)).map(|row| (top, row)).or_else(|| {
                 // 省かれて無くなったなら、その下で最初に残っているものに合わせる
                 let rows: HashMap<Oid, usize> = (0..new.len()).map(|row| (new.oid(row), row)).collect();
                 (top..old.len()).find_map(|row| Some((row, *rows.get(&old.oid(row))?)))
             })
         });
         if let Some((from, to)) = anchor {
-            offset.y = (offset.y - px(ROW_HEIGHT) * (to as f32 - from as f32)).min(px(0.));
+            let moved = self.lines.line_of(to) as f32 - old_lines.line_of(from) as f32;
+            offset.y = (offset.y - px(ROW_HEIGHT) * moved).min(px(0.));
             handle.set_offset(offset);
         }
     }
@@ -320,7 +397,7 @@ impl HistoryView {
         };
         self.jump = None;
         self.selected = Some(self.shown().oid(row));
-        self.scroll.scroll_to_item_strict(row, ScrollStrategy::Center);
+        self.scroll.scroll_to_item_strict(self.lines.line_of(row), ScrollStrategy::Center);
     }
 
     fn on_key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -362,26 +439,29 @@ impl HistoryView {
 
     fn render_rows(&mut self, range: Range<usize>, _: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let gray = rgb(0xa0a4ab);
-        let graphs = graph::rows(&self.shown().chunks, range.clone());
+        if range.is_empty() {
+            return Vec::new();
+        }
+        let first = self.lines.at(range.start).row();
+        let graphs = graph::rows(&self.shown().chunks, first..self.lines.at(range.end - 1).row() + 1);
         range
-            .zip(graphs)
-            .map(|(row, graph)| {
+            .map(|index| {
+                let line = self.lines.at(index);
+                let row = line.row();
+                let graph = graphs[row - first].clone();
                 if let Some(count) = self.overview.skipped.get(row).copied().filter(|count| *count > 0) {
                     return render_gap(graph, count).into_any_element();
                 }
                 let oid = self.shown().oid(row);
-                let text = self.text(oid);
-                let date = date::format(self.shown().time(row));
-                let refs = self.history.refs.labels.get(&oid).cloned().unwrap_or_default();
                 let selected = self.selected == Some(oid);
-                div()
-                    .id(row)
+                let base = div()
+                    .id(index)
                     .flex()
                     .items_center()
                     .w_full()
                     .h(px(ROW_HEIGHT))
-                    .px_2()
-                    .gap_2()
+                    .px(px(ROW_PADDING))
+                    .gap(px(ROW_GAP))
                     .whitespace_nowrap()
                     .when(selected, |this| this.bg(rgb(0x2f4a6d)))
                     .when(!selected, |this| this.hover(|this| this.bg(rgb(0x2a2d33))))
@@ -389,22 +469,47 @@ impl HistoryView {
                         this.selected = Some(oid);
                         this.jump = None;
                         cx.notify();
-                    }))
-                    .child(
-                        canvas(|_, _, _| (), move |bounds, _, window, _| paint_graph(&graph, false, bounds, window))
-                            .flex_none()
-                            .w(px(GRAPH_WIDTH))
-                            .h_full(),
-                    )
-                    .children(
-                        refs.into_iter()
-                            .take(3)
-                            .map(|name| div().flex_none().px_1().rounded_sm().bg(rgb(0x3b5a3f)).text_xs().child(name)),
-                    )
-                    .child(div().flex_1().min_w_0().truncate().child(text.summary))
-                    .child(div().flex_none().w(px(160.)).truncate().text_color(gray).child(text.author))
-                    .child(div().flex_none().w(px(130.)).text_color(gray).child(date))
-                    .into_any_element()
+                    }));
+                if let Line::Names { index, .. } = line {
+                    let ends = &self.name_ends[&oid];
+                    let start = if index == 0 { 0 } else { ends[index - 1] };
+                    let names = self.history.refs.labels[&oid][start..ends[index]].to_vec();
+                    let lanes = graph.below();
+                    return base
+                        .child(
+                            canvas(|_, _, _| (), move |bounds, _, window, _| paint_lines(&lanes, bounds, window))
+                                .flex_none()
+                                .w(px(GRAPH_WIDTH))
+                                .h_full(),
+                        )
+                        .child(div().flex().flex_1().min_w_0().gap(px(NAME_GAP)).children(names.into_iter().map(
+                            |name| {
+                                // 1 つで幅を超える名前だけは、末尾を省略する
+                                div()
+                                    .flex_none()
+                                    .max_w_full()
+                                    .truncate()
+                                    .px(px(NAME_PADDING))
+                                    .rounded_sm()
+                                    .bg(rgb(0x3b5a3f))
+                                    .text_size(px(NAME_SIZE))
+                                    .child(name)
+                            },
+                        )))
+                        .into_any_element();
+                }
+                let text = self.text(oid);
+                let date = date::format(self.shown().time(row));
+                base.child(
+                    canvas(|_, _, _| (), move |bounds, _, window, _| paint_graph(&graph, false, bounds, window))
+                        .flex_none()
+                        .w(px(GRAPH_WIDTH))
+                        .h_full(),
+                )
+                .child(div().flex_1().min_w_0().truncate().child(text.summary))
+                .child(div().flex_none().w(px(160.)).truncate().text_color(gray).child(text.author))
+                .child(div().flex_none().w(px(130.)).text_color(gray).child(date))
+                .into_any_element()
             })
             .collect()
     }
@@ -431,8 +536,8 @@ impl HistoryView {
         }
         bench.frames.extend(interval);
         if bench.frames.len() < FRAMES + WARMUP {
-            let row = (bench.frames.len() * 7) % self.history.len().max(1);
-            self.scroll.scroll_to_item_strict(row, ScrollStrategy::Top);
+            let line = (bench.frames.len() * 7) % self.lines.len().max(1);
+            self.scroll.scroll_to_item_strict(line, ScrollStrategy::Top);
             window.request_animation_frame();
             return;
         }
@@ -500,8 +605,9 @@ fn render_gap(graph: RowGraph, count: u32) -> impl IntoElement {
 
 impl Render for HistoryView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.fit_names(window, cx);
         self.bench_step(window);
-        let list = uniform_list("history", self.shown().len(), cx.processor(Self::render_rows))
+        let list = uniform_list("history", self.lines.len(), cx.processor(Self::render_rows))
             .track_scroll(&self.scroll)
             // 待っている間に自分でスクロールしたら、あとから勝手に動かさない
             .on_scroll(cx.listener(|this, _, _, cx| {

@@ -116,6 +116,14 @@ pub struct RowGraph {
     pub passing: Vec<u16>,
 }
 
+impl RowGraph {
+    /// この行の下端に出ている線
+    pub fn below(&self) -> Vec<u16> {
+        let own = self.outgoing.iter().filter(|lane| !self.passing.contains(lane));
+        self.passing.iter().chain(own).copied().collect()
+    }
+}
+
 /// 各レーンが次に到達するコミットの id。`None` は空き。
 #[derive(Clone, Default)]
 struct Lanes(Vec<Option<u32>>);
