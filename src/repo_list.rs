@@ -1,11 +1,13 @@
 //! 左側に並べるリポジトリの一覧と、その保存。
 
 use std::{
-    fs, io,
+    io,
     path::{Path, PathBuf},
 };
 
 use git2::Repository;
+
+use crate::storage;
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct RepoList {
@@ -42,21 +44,11 @@ impl RepoList {
     }
 
     pub fn load(file: &Path) -> io::Result<Self> {
-        match fs::read_to_string(file) {
-            Ok(text) => Ok(Self::parse(&text)),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(error) => Err(error),
-        }
+        Ok(Self::parse(&storage::read(file)?))
     }
 
     pub fn save(&self, file: &Path) -> io::Result<()> {
-        if let Some(dir) = file.parent() {
-            fs::create_dir_all(dir)?;
-        }
-        // 書いている途中で終了しても、前の一覧が壊れないようにする
-        let temporary = file.with_extension("tmp");
-        fs::write(&temporary, self.format())?;
-        fs::rename(temporary, file)
+        storage::write(file, &self.format())
     }
 
     /// 1 行に 1 つ、選択中のものは `* `、ほかは空白 2 つに続けてパスを書く。
@@ -81,17 +73,10 @@ impl RepoList {
     }
 }
 
-/// 一覧の保存先。環境変数 `YALGI_CONFIG_DIR` で変えられる。
-pub fn default_file() -> Option<PathBuf> {
-    let dir = match std::env::var_os("YALGI_CONFIG_DIR") {
-        Some(dir) => PathBuf::from(dir),
-        None => dirs::config_dir()?.join("yalgi"),
-    };
-    Some(dir.join("repositories.txt"))
-}
-
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     fn list(paths: &[&str], active: Option<usize>) -> RepoList {

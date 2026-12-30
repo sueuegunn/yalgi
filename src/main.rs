@@ -1,18 +1,21 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod add_view;
+mod app_view;
 mod date;
-mod date_field;
 mod graph;
 mod graph_paint;
 mod history;
 mod history_view;
 mod repo_list;
+mod storage;
+mod text_field;
 mod workspace;
 
 use std::{path::PathBuf, time::Instant};
 
+use app_view::AppView;
 use gpui::{App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px, size};
-use workspace::Workspace;
 
 /// 使い方: `yalgi [一覧に追加して開くリポジトリのパス] [--bench 結果の出力先]`
 fn main() {
@@ -40,8 +43,8 @@ fn main() {
             ..Default::default()
         };
         // 計測では、普段使っている一覧を読みも書きもしない
-        let file = if bench.is_some() { None } else { repo_list::default_file() };
-        cx.open_window(options, move |window, cx| cx.new(|cx| Workspace::new(file, path, started, bench, window, cx)))
+        let config = if bench.is_some() { None } else { storage::config_dir() };
+        cx.open_window(options, move |window, cx| cx.new(|cx| AppView::new(config, path, started, bench, window, cx)))
             .detach();
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {

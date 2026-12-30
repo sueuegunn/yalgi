@@ -43,6 +43,19 @@ pub fn parse_end(text: &str) -> Option<i64> {
     Some(next.timestamp() - 1)
 }
 
+/// 日本語入力のままでも打てるように全角を半角にし、日時に使わない文字を捨てる。
+pub fn normalize(c: char) -> Option<char> {
+    match c {
+        '０'..='９' => char::from_u32(c as u32 - '０' as u32 + '0' as u32),
+        'ー' | '－' | '−' => Some('-'),
+        '／' | '・' => Some('/'),
+        '：' => Some(':'),
+        '\u{3000}' => Some(' '),
+        '0'..='9' | '-' | '/' | ':' | ' ' => Some(c),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -63,5 +76,11 @@ mod tests {
         for text in ["", "abc", "24-05-10", "2024-13", "2024-02-30", "20245", "2024-05-10 13", "99999999999999"] {
             assert_eq!(parse_end(text), None, "{text}");
         }
+    }
+
+    #[test]
+    fn normalizes_full_width_input() {
+        let text: String = "２０２４ー０５－10　１３：４５年a".chars().filter_map(super::normalize).collect();
+        assert_eq!(text, "2024-05-10 13:45");
     }
 }

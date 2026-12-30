@@ -16,14 +16,15 @@ use gpui::{
 
 use crate::{
     date,
-    date_field::{DateField, Submitted},
     graph::{self, CHUNK_ROWS, Chunk},
     graph_paint::{GRAPH_WIDTH, paint_graph},
     history::{self, Branch, Event, History, Refs},
+    text_field::{FieldEvent, TextField},
 };
 
 const ROW_HEIGHT: f32 = 24.;
 const INFO_CACHE_LIMIT: usize = 1000;
+const DATE_CHARS: usize = 16;
 
 #[derive(Clone)]
 struct RowText {
@@ -68,7 +69,7 @@ pub struct HistoryView {
     texts: HashMap<Oid, RowText>,
     scroll: UniformListScrollHandle,
     focus: FocusHandle,
-    date_field: Entity<DateField>,
+    date_field: Entity<TextField>,
     started: Instant,
     bench: Option<Bench>,
 }
@@ -98,13 +99,17 @@ impl HistoryView {
         })
         .detach();
 
-        let date_field = cx.new(DateField::new);
-        cx.subscribe(&date_field, |this, field, Submitted(text), cx| match date::parse_end(text) {
-            Some(time) => this.jump_to(Jump::Time(time), cx),
-            None => field.update(cx, |field, cx| {
-                field.invalid = true;
-                cx.notify();
-            }),
+        let date_field = cx.new(|cx| TextField::new("例: 2024-05-10", DATE_CHARS, date::normalize, cx));
+        cx.subscribe(&date_field, |this, field, event, cx| match event {
+            FieldEvent::Submitted => match date::parse_end(field.read(cx).text()) {
+                Some(time) => this.jump_to(Jump::Time(time), cx),
+                None => field.update(cx, |field, cx| {
+                    field.invalid = true;
+                    cx.notify();
+                }),
+            },
+            FieldEvent::Cancelled => field.update(cx, |field, cx| field.set_text(String::new(), cx)),
+            FieldEvent::Changed => {}
         })
         .detach();
 
@@ -419,7 +424,7 @@ impl Render for HistoryView {
             .child(button("newest", "最新へ").on_click(cx.listener(|this, _, _, cx| this.jump_to_newest(cx))))
             .child(button("oldest", "最古へ").on_click(cx.listener(|this, _, _, cx| this.jump_to(Jump::Oldest, cx))))
             .child(div().ml_2().child("日時へ移動"))
-            .child(self.date_field.clone());
+            .child(div().w(px(170.)).child(self.date_field.clone()));
         let list = uniform_list("history", self.history.len(), cx.processor(Self::render_rows))
             .track_scroll(&self.scroll)
             // 待っている間に自分でスクロールしたら、あとから勝手に動かさない

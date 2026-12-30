@@ -1,4 +1,4 @@
-//! 日時を打つ 1 行の入力欄。末尾への追加と削除だけができる。
+//! 1 行の入力欄。末尾への追加と削除だけができる。
 
 use std::ops::Range;
 
@@ -7,36 +7,73 @@ use gpui::{
     Pixels, Point, UTF16Selection, Window, canvas, div, prelude::*, px, rgb,
 };
 
-const MAX_CHARS: usize = 16;
+pub enum FieldEvent {
+    Changed,
+    /// Enter
+    Submitted,
+    /// Escape
+    Cancelled,
+}
 
-/// Enter で確定した文字列
-pub struct Submitted(pub String);
-
-pub struct DateField {
+pub struct TextField {
     pub focus: FocusHandle,
     text: String,
     /// IME で変換中の文字列
     composing: String,
     pub invalid: bool,
+    placeholder: &'static str,
+    max_chars: usize,
+    /// 打たれた文字を直す。`None` なら捨てる
+    accept: fn(char) -> Option<char>,
 }
 
-impl EventEmitter<Submitted> for DateField {}
+impl EventEmitter<FieldEvent> for TextField {}
 
-impl DateField {
-    pub fn new(cx: &mut Context<Self>) -> Self {
-        Self { focus: cx.focus_handle(), text: String::new(), composing: String::new(), invalid: false }
+impl TextField {
+    pub fn new(
+        placeholder: &'static str,
+        max_chars: usize,
+        accept: fn(char) -> Option<char>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self {
+            focus: cx.focus_handle(),
+            text: String::new(),
+            composing: String::new(),
+            invalid: false,
+            placeholder,
+            max_chars,
+            accept,
+        }
+    }
+
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// 中身を入れ替える。`Changed` は送らない。
+    pub fn set_text(&mut self, text: String, cx: &mut Context<Self>) {
+        self.text = text;
+        self.composing.clear();
+        self.invalid = false;
+        cx.notify();
     }
 
     fn on_key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         if !self.composing.is_empty() {
+            // 変換の取り消しを、画面を閉じる操作にしない
+            if event.keystroke.key == "escape" {
+                cx.stop_propagation();
+            }
             return;
         }
         match event.keystroke.key.as_str() {
-            "enter" => cx.emit(Submitted(self.text.clone())),
+            "enter" => cx.emit(FieldEvent::Submitted),
             "backspace" => {
                 self.text.pop();
+                cx.emit(FieldEvent::Changed);
             }
-            "escape" => self.text.clear(),
+            "escape" => cx.emit(FieldEvent::Cancelled),
             // 残りの文字は入力ハンドラーに届く
             _ => return,
         }
@@ -50,20 +87,7 @@ impl DateField {
     }
 }
 
-/// 日本語入力のままでも打てるように全角を半角にし、日時に使わない文字を捨てる。
-fn normalize(text: &str) -> impl Iterator<Item = char> {
-    text.chars().filter_map(|c| match c {
-        '０'..='９' => char::from_u32(c as u32 - '０' as u32 + '0' as u32),
-        'ー' | '－' | '−' => Some('-'),
-        '／' | '・' => Some('/'),
-        '：' => Some(':'),
-        '\u{3000}' => Some(' '),
-        '0'..='9' | '-' | '/' | ':' | ' ' => Some(c),
-        _ => None,
-    })
-}
-
-impl EntityInputHandler for DateField {
+impl EntityInputHandler for TextField {
     fn text_for_range(
         &mut self,
         _: Range<usize>,
@@ -91,9 +115,10 @@ impl EntityInputHandler for DateField {
 
     fn replace_text_in_range(&mut self, _: Option<Range<usize>>, text: &str, _: &mut Window, cx: &mut Context<Self>) {
         self.composing.clear();
-        let room = MAX_CHARS.saturating_sub(self.text.len());
-        self.text.extend(normalize(text).take(room));
+        let room = self.max_chars.saturating_sub(self.text.chars().count());
+        self.text.extend(text.chars().filter_map(self.accept).take(room));
         self.invalid = false;
+        cx.emit(FieldEvent::Changed);
         cx.notify();
     }
 
@@ -124,7 +149,7 @@ impl EntityInputHandler for DateField {
     }
 }
 
-impl Render for DateField {
+impl Render for TextField {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focused = self.focus.is_focused(window);
         let empty = self.text.is_empty() && self.composing.is_empty();
@@ -135,14 +160,17 @@ impl Render for DateField {
         };
         let (entity, focus) = (cx.entity(), self.focus.clone());
         div()
-            .id("date")
+            .id("field")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key))
             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.focus.focus(window, cx)))
             .relative()
             .flex()
             .items_center()
-            .w(px(170.))
+            .w_full()
+            .flex_none()
+            .overflow_hidden()
+            .whitespace_nowrap()
             .h(px(24.))
             .px_2()
             .rounded_sm()
@@ -150,7 +178,7 @@ impl Render for DateField {
             .border_color(border)
             .bg(rgb(0x1e2025))
             .cursor_text()
-            .when(empty, |this| this.child(div().text_color(rgb(0x7a7f87)).child("例: 2024-05-10")))
+            .when(empty, |this| this.child(div().text_color(rgb(0x7a7f87)).child(self.placeholder)))
             .child(self.text.clone())
             .child(div().underline().child(self.composing.clone()))
             .when(focused && !empty, |this| this.child(div().w(px(1.)).h(px(14.)).bg(rgb(0xe3e5e8))))
@@ -164,13 +192,5 @@ impl Render for DateField {
                 .absolute()
                 .size_full(),
             )
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn normalizes_full_width_input() {
-        assert_eq!(super::normalize("２０２４ー０５－10　１３：４５年a").collect::<String>(), "2024-05-10 13:45");
     }
 }
