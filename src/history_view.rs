@@ -9,8 +9,9 @@ use std::{
 use futures::{StreamExt as _, channel::mpsc};
 use git2::{Oid, Repository};
 use gpui::{
-    AnyElement, App, Context, EventEmitter, FocusHandle, KeyDownEvent, ScrollStrategy, SharedString, TextStyle,
-    UniformListScrollHandle, Window, canvas, div, prelude::*, px, rgb, rgba, uniform_list,
+    AnyElement, App, Context, DispatchPhase, EventEmitter, FocusHandle, KeyDownEvent, ScrollDelta, ScrollEvent,
+    SharedString, TextStyle, UniformListScrollHandle, Window, canvas, div, point, prelude::*, px, rgb, rgba,
+    uniform_list,
 };
 
 use crate::{
@@ -32,6 +33,8 @@ const NAME_SIZE: f32 = 12.;
 /// 行の左右の余白と、グラフと文字の間隔
 const ROW_PADDING: f32 = 8.;
 const ROW_GAP: f32 = 8.;
+/// 切り替えなどを置く、いちばん下の帯の高さ
+const FOOTER_HEIGHT: f32 = 34.;
 const AUTHOR_WIDTH: f32 = 160.;
 const DATE_WIDTH: f32 = 130.;
 /// 幹として扱うブランチ
@@ -92,6 +95,10 @@ pub struct HistoryView {
     jump: Option<Jump>,
     texts: HashMap<Oid, RowText>,
     scroll: UniformListScrollHandle,
+    /// 一覧に欠けずに収まる行の数
+    visible_lines: usize,
+    /// まだ 1 行に満たない、スクロールの端数
+    scroll_rest: f32,
     focus: FocusHandle,
     started: Instant,
     bench: Option<Bench>,
@@ -151,6 +158,8 @@ impl HistoryView {
             jump: None,
             texts: HashMap::new(),
             scroll: UniformListScrollHandle::new(),
+            visible_lines: 0,
+            scroll_rest: 0.,
             focus: cx.focus_handle(),
             started,
             bench: bench.map(|output| Bench {
@@ -334,20 +343,47 @@ impl HistoryView {
     fn extend_lines(&mut self) {
         let mut lines = std::mem::take(&mut self.lines);
         let shown = self.shown();
-        let is_gap = |row: usize| self.overview.skipped.get(row).is_some_and(|count| *count > 0);
         lines.extend(shown.len(), |row| match self.name_ends.get(&shown.oid(row)) {
-            Some(ends) if !is_gap(row) => ends.len(),
+            Some(ends) if !self.is_gap(row) => ends.len(),
             _ => 0,
         });
         self.lines = lines;
     }
 
+    /// 画面のいちばん上に出ている行
+    fn top_line(&self) -> usize {
+        let offset = self.scroll.0.borrow().base_handle.offset();
+        (-offset.y / px(ROW_HEIGHT)).round().max(0.) as usize
+    }
+
+    /// 行の上端が、いつも一覧の上端に揃うようにスクロールする。最後の行まで来たら、余った高さは下に空ける。
+    fn set_top_line(&self, line: usize) {
+        let line = line.min(self.lines.len().saturating_sub(self.visible_lines));
+        let handle = self.scroll.0.borrow().base_handle.clone();
+        handle.set_offset(point(px(0.), px(-ROW_HEIGHT * line as f32)));
+    }
+
+    fn on_scroll(&mut self, delta: ScrollDelta, cx: &mut Context<Self>) {
+        let lines = match delta {
+            ScrollDelta::Lines(delta) => delta.y,
+            ScrollDelta::Pixels(delta) => delta.y / px(ROW_HEIGHT),
+        };
+        // 向きを変えたら、前の向きの端数は捨てる
+        if self.scroll_rest * lines < 0. {
+            self.scroll_rest = 0.;
+        }
+        self.scroll_rest += lines;
+        let whole = self.scroll_rest.trunc();
+        self.scroll_rest -= whole;
+        self.set_top_line(self.top_line().saturating_add_signed(-whole as isize));
+        // 待っている間に自分でスクロールしたら、あとから勝手に動かさない
+        self.jump = None;
+        cx.notify();
+    }
+
     /// 行を入れ替えても、いま見ているコミットが同じ位置に残るようにする。
     fn change_rows(&mut self, change: impl FnOnce(&mut Self)) {
-        let handle = self.scroll.0.borrow().base_handle.clone();
-        let mut offset = handle.offset();
-        let top = (-offset.y / px(ROW_HEIGHT)).max(0.) as usize;
-        let height = (handle.bounds().size.height / px(ROW_HEIGHT)) as usize;
+        let top = self.top_line();
         let old = History { chunks: self.shown().chunks.clone(), ..Default::default() };
         let old_lines = std::mem::take(&mut self.lines);
         change(self);
@@ -358,7 +394,8 @@ impl HistoryView {
         let new = self.shown();
         // 選択中のコミットが見えていれば、それを優先する
         let selected = self.selected.and_then(|oid| {
-            let mut visible = (top..(top + height).min(old_lines.len())).map(|line| old_lines.at(line).row());
+            let mut visible =
+                (top..(top + self.visible_lines).min(old_lines.len())).map(|line| old_lines.at(line).row());
             let row = visible.find(|row| old.oid(*row) == oid)?;
             Some((row, new.row_of(oid)?))
         });
@@ -372,9 +409,7 @@ impl HistoryView {
             })
         });
         if let Some((from, to)) = anchor {
-            let moved = self.lines.line_of(to) as f32 - old_lines.line_of(from) as f32;
-            offset.y = (offset.y - px(ROW_HEIGHT) * moved).min(px(0.));
-            handle.set_offset(offset);
+            self.set_top_line((top + self.lines.line_of(to)).saturating_sub(old_lines.line_of(from)));
         }
     }
 
@@ -414,7 +449,7 @@ impl HistoryView {
 
     fn jump_to_newest(&mut self, cx: &mut Context<Self>) {
         self.jump = None;
-        self.scroll.scroll_to_item_strict(0, ScrollStrategy::Top);
+        self.set_top_line(0);
         cx.notify();
     }
 
@@ -442,7 +477,7 @@ impl HistoryView {
         };
         self.jump = None;
         self.selected = Some(self.shown().oid(row));
-        self.scroll.scroll_to_item_strict(self.lines.line_of(row), ScrollStrategy::Center);
+        self.set_top_line(self.lines.line_of(row).saturating_sub(self.visible_lines / 2));
     }
 
     fn on_key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -467,6 +502,10 @@ impl HistoryView {
         }
     }
 
+    fn is_gap(&self, row: usize) -> bool {
+        self.overview.skipped.get(row).is_some_and(|count| *count > 0)
+    }
+
     fn text(&mut self, oid: Oid) -> RowText {
         if let Some(text) = self.texts.get(&oid) {
             return text.clone();
@@ -485,13 +524,15 @@ impl HistoryView {
 
     fn render_rows(&mut self, range: Range<usize>, _: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let gray = rgb(0xa0a4ab);
+        // 最後に足した空の行
+        let blank = range.end > self.lines.len();
+        let range = range.start..range.end.min(self.lines.len());
+        let blank = blank.then(|| div().h(px(ROW_HEIGHT)).into_any_element());
         if range.is_empty() {
-            return Vec::new();
+            return blank.into_iter().collect();
         }
         let first = self.lines.at(range.start).row();
-        // 途中までスクロールしても年月日が分かるように、上端で切れていない最初の行には全部出す
-        let scrolled = -self.scroll.0.borrow().base_handle.offset().y / px(ROW_HEIGHT);
-        let first_whole = scrolled.ceil().max(0.) as usize;
+        // 画面のいちばん上のコミットには、年月日を全部出す
         let mut date_above: Option<Date> = None;
         let highlight = self.branch.as_ref().map(|(_, highlight)| highlight);
         let graphs = graph::rows(&self.shown().chunks, first..self.lines.at(range.end - 1).row() + 1, highlight);
@@ -565,9 +606,7 @@ impl HistoryView {
                 let text = self.text(oid);
                 let date = Date::new(self.shown().time(row));
                 let shown_parts = date.shown_parts(date_above.as_ref());
-                if index >= first_whole {
-                    date_above = Some(date.clone());
-                }
+                date_above = Some(date.clone());
                 // 省いた位も幅は残し、縦に揃える
                 let day = date.day_parts.into_iter().zip(shown_parts);
                 let day = day.map(|(part, shown)| div().when(!shown, |this| this.invisible()).child(part));
@@ -599,6 +638,7 @@ impl HistoryView {
                 )
                 .into_any_element()
             })
+            .chain(blank)
             .collect()
     }
 
@@ -625,7 +665,7 @@ impl HistoryView {
         bench.frames.extend(interval);
         if bench.frames.len() < FRAMES + WARMUP {
             let line = (bench.frames.len() * 7) % self.lines.len().max(1);
-            self.scroll.scroll_to_item_strict(line, ScrollStrategy::Top);
+            self.set_top_line(line);
             window.request_animation_frame();
             return;
         }
@@ -718,15 +758,26 @@ impl Render for HistoryView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.fit_names(window, cx);
         self.bench_step(window);
-        let list = uniform_list("history", self.lines.len(), cx.processor(Self::render_rows))
-            .track_scroll(&self.scroll)
-            // 待っている間に自分でスクロールしたら、あとから勝手に動かさない
-            .on_scroll(cx.listener(|this, _, _, cx| {
-                if this.jump.take().is_some() {
-                    cx.notify();
-                }
-            }))
-            .flex_1();
+        self.visible_lines =
+            ((f32::from(window.viewport_size().height) - ROW_HEIGHT - FOOTER_HEIGHT) / ROW_HEIGHT) as usize;
+        self.set_top_line(self.top_line());
+        // 最後の行の下にも余りを空けられるように、空の行を 1 つ足す
+        let count = if self.lines.len() == 0 { 0 } else { self.lines.len() + 1 };
+        let list =
+            uniform_list("history", count, cx.processor(Self::render_rows)).track_scroll(&self.scroll).size_full();
+        let view = cx.entity();
+        // 一覧が 1px 単位で動かす前に受け取り、行の単位で動かす
+        let scroll_area = canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                window.on_mouse_event(move |event: &ScrollEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Capture && bounds.contains(&event.position) {
+                        cx.stop_propagation();
+                        view.update(cx, |this, cx| this.on_scroll(event.delta, cx));
+                    }
+                });
+            },
+        );
         div()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key))
@@ -737,7 +788,14 @@ impl Render for HistoryView {
             .text_color(rgb(0xe3e5e8))
             .text_sm()
             .child(render_header())
-            .child(list)
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .child(list)
+                    .child(scroll_area.absolute().top_0().left_0().size_full()),
+            )
             .child(
                 div()
                     .flex()
@@ -745,7 +803,7 @@ impl Render for HistoryView {
                     .items_center()
                     .gap_1()
                     .px_2()
-                    .py_1()
+                    .h(px(FOOTER_HEIGHT))
                     .bg(rgb(0x17191d))
                     .text_xs()
                     .child(div().flex_1().min_w_0().truncate().child(self.status()))
