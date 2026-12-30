@@ -5750,6 +5750,7 @@ version = "0.3.0"
 dependencies = [
  "chrono",
  "dirs",
+ "embed-resource",
  "futures",
  "git2",
  "gpui",

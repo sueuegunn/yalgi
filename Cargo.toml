@@ -14,3 +14,6 @@ gpui_platform = "0.3.0"
 [profile.release]
 lto = "thin"
 strip = "debuginfo"
+
+[build-dependencies]
+embed-resource = "3"
