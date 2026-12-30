@@ -3,8 +3,8 @@
 use std::path::{Path, PathBuf};
 
 use gpui::{
-    Context, Entity, EventEmitter, FocusHandle, KeyDownEvent, PathPromptOptions, SharedString, Subscription, Task,
-    Window, div, prelude::*, px, rgb, svg,
+    Context, Entity, EventEmitter, FocusHandle, FontWeight, KeyDownEvent, PathPromptOptions, SharedString,
+    Subscription, Task, Window, div, prelude::*, px, rgb, svg,
 };
 
 use crate::{
@@ -294,7 +294,7 @@ impl AddView {
             .w(px(280.))
             .h_full()
             .gap_2()
-            .child(div().flex_none().text_xs().child("Workspaces"))
+            .child(section_title("Workspaces"))
             .child(
                 div()
                     .id("workspaces")
@@ -352,8 +352,13 @@ impl AddView {
                 }))
                 .into_any_element(),
         };
-        column.child(div().flex_none().text_xs().child("Repositories to add")).child(list)
+        column.child(section_title("Repositories to add")).child(list)
     }
+}
+
+/// 画面の題より小さく、中身の文字より大きい見出し
+fn section_title(label: &'static str) -> gpui::Div {
+    div().flex_none().text_size(px(15.)).font_weight(FontWeight::BOLD).child(label)
 }
 
 /// 長いパスは、見分けのつく末尾を残して省略する。
@@ -400,7 +405,7 @@ impl Render for AddView {
                     .flex_none()
                     .items_center()
                     .gap_2()
-                    .child(div().flex_1().text_base().child("Add repository"))
+                    .child(div().flex_1().text_size(px(20.)).font_weight(FontWeight::BOLD).child("Add repository"))
                     .child(button("pick-repository", "Choose folder…").on_click(cx.listener(|this, _, window, cx| {
                         this.pick_folder("Add", |_, path, _, cx| cx.emit(AddEvent::Picked(path.to_owned())), window, cx)
                     })))
