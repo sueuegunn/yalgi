@@ -15,7 +15,7 @@ use gpui::{
 
 use crate::{
     app_view::SIDEBAR_WIDTH,
-    date,
+    date::Date,
     graph::{self, Highlight, RowGraph},
     graph_paint::{BACKGROUND, DIM_OPACITY, GRAPH_WIDTH, lane_center, lane_color, paint_graph, paint_lines},
     history::{self, Branch, Event, History, Refs},
@@ -489,6 +489,10 @@ impl HistoryView {
             return Vec::new();
         }
         let first = self.lines.at(range.start).row();
+        // 途中までスクロールしても年月日が分かるように、上端で切れていない最初の行には全部出す
+        let scrolled = -self.scroll.0.borrow().base_handle.offset().y / px(ROW_HEIGHT);
+        let first_whole = scrolled.ceil().max(0.) as usize;
+        let mut date_above: Option<Date> = None;
         let highlight = self.branch.as_ref().map(|(_, highlight)| highlight);
         let graphs = graph::rows(&self.shown().chunks, first..self.lines.at(range.end - 1).row() + 1, highlight);
         range
@@ -559,7 +563,14 @@ impl HistoryView {
                         .into_any_element();
                 }
                 let text = self.text(oid);
-                let date = date::format(self.shown().time(row));
+                let date = Date::new(self.shown().time(row));
+                let shown_parts = date.shown_parts(date_above.as_ref());
+                if index >= first_whole {
+                    date_above = Some(date.clone());
+                }
+                // 省いた位も幅は残し、縦に揃える
+                let day = date.day_parts.into_iter().zip(shown_parts);
+                let day = day.map(|(part, shown)| div().when(!shown, |this| this.invisible()).child(part));
                 base.child(
                     canvas(|_, _, _| (), move |bounds, _, window, _| paint_graph(&graph, false, bounds, window))
                         .flex_none()
@@ -576,7 +587,16 @@ impl HistoryView {
                         .text_color(gray)
                         .child(text.author),
                 )
-                .child(div().flex_none().w(px(DATE_WIDTH)).opacity(opacity).text_color(gray).child(date))
+                .child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .w(px(DATE_WIDTH))
+                        .opacity(opacity)
+                        .text_color(gray)
+                        .children(day)
+                        .child(div().ml_1().child(date.time)),
+                )
                 .into_any_element()
             })
             .collect()
