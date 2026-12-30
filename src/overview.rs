@@ -1,6 +1,6 @@
-//! 履歴の概略。枝の先頭・分岐元・マージだけを残し、間の一本道を省く。
+//! 履歴の概略。枝の先頭・分岐元・マージと、ブランチやタグの付いたコミットだけを残し、間の一本道を省く。
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 use git2::Oid;
 
@@ -31,8 +31,8 @@ struct Node {
 }
 
 impl Overview {
-    /// `history` は、子が必ず親より先に並んでいること。
-    pub fn new(history: &History, tips: &HashSet<Oid>) -> Self {
+    /// `history` は、子が必ず親より先に並んでいること。`labels` にあるコミットは省かない。
+    pub fn new(history: &History, labels: &HashMap<Oid, Vec<String>>) -> Self {
         let commits = || {
             history.chunks.iter().flat_map(|chunk| (0..chunk.ids.len()).map(move |row| (&**chunk, row, chunk.ids[row])))
         };
@@ -62,7 +62,7 @@ impl Overview {
                     _ => None,
                 };
                 let (target, skipped) = match next {
-                    Some(next) if node.children == 1 && !node.merged && !tips.contains(&chunk.oids[row]) => {
+                    Some(next) if node.children == 1 && !node.merged && !labels.contains_key(&chunk.oids[row]) => {
                         (next.target, next.skipped + 1)
                     }
                     _ => (id, 0),
@@ -107,14 +107,14 @@ mod tests {
         Oid::from_str(&format!("{:040x}", id + 1)).unwrap()
     }
 
-    fn overview(parents: &[&[u32]], tips: &[u32]) -> (Vec<u32>, Overview) {
+    fn overview(parents: &[&[u32]], named: &[u32]) -> (Vec<u32>, Overview) {
         let mut builder = ChunkBuilder::default();
         let mut history = History::default();
         for (id, parents) in (0..).zip(parents) {
             history.chunks.extend(builder.push(oid(id), 0, id, parents));
         }
         history.chunks.extend(builder.finish());
-        let overview = Overview::new(&history, &tips.iter().map(|id| oid(*id)).collect());
+        let overview = Overview::new(&history, &named.iter().map(|id| (oid(*id), Vec::new())).collect());
         let ids = overview.rows.chunks.iter().flat_map(|chunk| chunk.ids.clone()).collect();
         (ids, overview)
     }
@@ -134,7 +134,7 @@ mod tests {
     }
 
     #[test]
-    fn keeps_a_branch_in_the_middle_and_the_shallow_end() {
+    fn keeps_a_named_commit_in_the_middle_and_the_shallow_end() {
         let (ids, overview) = overview(&[&[1], &[2], &[3], &[4], &[5], &[MISSING_PARENT]], &[0, 2]);
         assert_eq!(ids, [0, 1, 2, 3, 5]);
         assert_eq!(overview.skipped, [0, 1, 0, 2, 0]);

@@ -266,7 +266,7 @@ impl HistoryView {
         self.overview = match (self.mode, &self.state) {
             // 分岐元かどうかは、すべての子が揃うまで決まらない
             (ViewMode::Full, _) | (_, LoadState::Loading) => Overview::default(),
-            (ViewMode::Overview, _) => Overview::new(&self.history, &self.history.refs.tips),
+            (ViewMode::Overview, _) => Overview::new(&self.history, &self.history.refs.labels),
         };
     }
 
