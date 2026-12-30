@@ -49,8 +49,7 @@ impl AddView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let nickname =
-            cx.new(|cx| TextField::new("ニックネーム（任意）", NICKNAME_CHARS, |c| (!c.is_control()).then_some(c), cx));
+        let nickname = cx.new(|cx| TextField::new("ニックネーム（任意）", NICKNAME_CHARS, cx));
         let subscription = cx.subscribe_in(&nickname, window, |this, field, event, window, cx| match event {
             FieldEvent::Changed => {
                 let text = field.read(cx).text().trim().to_owned();

@@ -72,21 +72,6 @@ impl History {
     pub fn row_of(&self, oid: Oid) -> Option<usize> {
         self.chunks.iter().flat_map(|chunk| &chunk.oids).position(|it| *it == oid)
     }
-
-    /// `time` より後のコミットと以前のコミットの境目の行。
-    ///
-    /// 日時は行の順に並んでいるとは限らないので、境目の反対側に入ってしまう行が
-    /// 最も少ない位置を選ぶ。日時の狂ったコミットが少し混ざっても引きずられない。
-    pub fn row_at_time(&self, time: i64) -> usize {
-        let (mut score, mut best_score, mut best_row) = (0i64, 0i64, 0);
-        for (row, &it) in self.chunks.iter().flat_map(|chunk| &chunk.times).enumerate() {
-            score += if it > time { 1 } else { -1 };
-            if score > best_score {
-                (best_score, best_row) = (score, row + 1);
-            }
-        }
-        best_row
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -512,20 +497,6 @@ mod tests {
         })
         .unwrap();
         assert_eq!(events, 1);
-    }
-
-    #[test]
-    fn finds_row_by_time() {
-        let times = [100, 90, 5, 80, 70, 60];
-        let commits: Vec<_> =
-            times.iter().enumerate().map(|(n, time)| (*time, if n < 5 { vec![n + 1] } else { vec![] })).collect();
-        let (history, _) = walk_fake(&commits);
-        assert_eq!(history.row_at_time(1000), 0);
-        assert_eq!(history.row_at_time(90), 1);
-        // 3 行目の 5 は狂った日時なので無視される
-        assert_eq!(history.row_at_time(65), 5);
-        assert_eq!(history.row_at_time(1), 6);
-        assert_eq!(History::default().row_at_time(1), 0);
     }
 
     #[test]

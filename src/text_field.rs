@@ -20,31 +20,15 @@ pub struct TextField {
     text: String,
     /// IME で変換中の文字列
     composing: String,
-    pub invalid: bool,
     placeholder: &'static str,
     max_chars: usize,
-    /// 打たれた文字を直す。`None` なら捨てる
-    accept: fn(char) -> Option<char>,
 }
 
 impl EventEmitter<FieldEvent> for TextField {}
 
 impl TextField {
-    pub fn new(
-        placeholder: &'static str,
-        max_chars: usize,
-        accept: fn(char) -> Option<char>,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        Self {
-            focus: cx.focus_handle(),
-            text: String::new(),
-            composing: String::new(),
-            invalid: false,
-            placeholder,
-            max_chars,
-            accept,
-        }
+    pub fn new(placeholder: &'static str, max_chars: usize, cx: &mut Context<Self>) -> Self {
+        Self { focus: cx.focus_handle(), text: String::new(), composing: String::new(), placeholder, max_chars }
     }
 
     pub fn text(&self) -> &str {
@@ -55,7 +39,6 @@ impl TextField {
     pub fn set_text(&mut self, text: String, cx: &mut Context<Self>) {
         self.text = text;
         self.composing.clear();
-        self.invalid = false;
         cx.notify();
     }
 
@@ -77,7 +60,6 @@ impl TextField {
             // 残りの文字は入力ハンドラーに届く
             _ => return,
         }
-        self.invalid = false;
         cx.stop_propagation();
         cx.notify();
     }
@@ -116,8 +98,7 @@ impl EntityInputHandler for TextField {
     fn replace_text_in_range(&mut self, _: Option<Range<usize>>, text: &str, _: &mut Window, cx: &mut Context<Self>) {
         self.composing.clear();
         let room = self.max_chars.saturating_sub(self.text.chars().count());
-        self.text.extend(text.chars().filter_map(self.accept).take(room));
-        self.invalid = false;
+        self.text.extend(text.chars().filter(|c| !c.is_control()).take(room));
         cx.emit(FieldEvent::Changed);
         cx.notify();
     }
@@ -153,11 +134,7 @@ impl Render for TextField {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focused = self.focus.is_focused(window);
         let empty = self.text.is_empty() && self.composing.is_empty();
-        let border = match (self.invalid, focused) {
-            (true, _) => rgb(0xf2777a),
-            (false, true) => rgb(0x4f9cf9),
-            (false, false) => rgb(0x3a3e46),
-        };
+        let border = if focused { rgb(0x4f9cf9) } else { rgb(0x3a3e46) };
         let (entity, focus) = (cx.entity(), self.focus.clone());
         div()
             .id("field")

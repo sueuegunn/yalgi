@@ -10,21 +10,19 @@ use std::{
 use futures::{StreamExt as _, channel::mpsc};
 use git2::{Oid, Repository};
 use gpui::{
-    Context, Entity, FocusHandle, KeyDownEvent, ScrollStrategy, SharedString, UniformListScrollHandle, Window, canvas,
-    div, prelude::*, px, rgb, uniform_list,
+    Context, FocusHandle, KeyDownEvent, ScrollStrategy, SharedString, UniformListScrollHandle, Window, canvas, div,
+    prelude::*, px, rgb, uniform_list,
 };
 
 use crate::{
     date,
-    graph::{self, CHUNK_ROWS, Chunk},
+    graph::{self, Chunk},
     graph_paint::{GRAPH_WIDTH, paint_graph},
     history::{self, Branch, Event, History, Refs},
-    text_field::{FieldEvent, TextField},
 };
 
 const ROW_HEIGHT: f32 = 24.;
 const INFO_CACHE_LIMIT: usize = 1000;
-const DATE_CHARS: usize = 16;
 
 #[derive(Clone)]
 struct RowText {
@@ -37,7 +35,6 @@ struct RowText {
 enum Jump {
     Oldest,
     Commit(Oid),
-    Time(i64),
 }
 
 enum LoadState {
@@ -69,7 +66,6 @@ pub struct HistoryView {
     texts: HashMap<Oid, RowText>,
     scroll: UniformListScrollHandle,
     focus: FocusHandle,
-    date_field: Entity<TextField>,
     started: Instant,
     bench: Option<Bench>,
 }
@@ -99,20 +95,6 @@ impl HistoryView {
         })
         .detach();
 
-        let date_field = cx.new(|cx| TextField::new("例: 2024-05-10", DATE_CHARS, date::normalize, cx));
-        cx.subscribe(&date_field, |this, field, event, cx| match event {
-            FieldEvent::Submitted => match date::parse_end(field.read(cx).text()) {
-                Some(time) => this.jump_to(Jump::Time(time), cx),
-                None => field.update(cx, |field, cx| {
-                    field.invalid = true;
-                    cx.notify();
-                }),
-            },
-            FieldEvent::Cancelled => field.update(cx, |field, cx| field.set_text(String::new(), cx)),
-            FieldEvent::Changed => {}
-        })
-        .detach();
-
         Self {
             path,
             refreshing: false,
@@ -124,7 +106,6 @@ impl HistoryView {
             texts: HashMap::new(),
             scroll: UniformListScrollHandle::new(),
             focus: cx.focus_handle(),
-            date_field,
             started,
             bench: bench.map(|output| Bench {
                 output,
@@ -248,14 +229,6 @@ impl HistoryView {
                     return;
                 }
             },
-            Some(Jump::Time(time)) => {
-                let row = self.history.row_at_time(time);
-                // 日時の順は多少前後するので、余裕を持って先まで読めてから決める
-                if !finished && row + CHUNK_ROWS > last {
-                    return;
-                }
-                row.min(last)
-            }
         };
         self.jump = None;
         self.selected = Some(self.history.oid(row));
@@ -397,34 +370,9 @@ impl HistoryView {
     }
 }
 
-fn button(id: &'static str, label: &'static str) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
-        .flex()
-        .items_center()
-        .h(px(24.))
-        .px_2()
-        .rounded_sm()
-        .bg(rgb(0x2f3239))
-        .hover(|this| this.bg(rgb(0x3a3e46)))
-        .cursor_pointer()
-        .child(label)
-}
-
 impl Render for HistoryView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.bench_step(window);
-        let toolbar = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap_2()
-            .p_2()
-            .bg(rgb(0x17191d))
-            .child(button("newest", "最新へ").on_click(cx.listener(|this, _, _, cx| this.jump_to_newest(cx))))
-            .child(button("oldest", "最古へ").on_click(cx.listener(|this, _, _, cx| this.jump_to(Jump::Oldest, cx))))
-            .child(div().ml_2().child("日時へ移動"))
-            .child(div().w(px(170.)).child(self.date_field.clone()));
         let list = uniform_list("history", self.history.len(), cx.processor(Self::render_rows))
             .track_scroll(&self.scroll)
             // 待っている間に自分でスクロールしたら、あとから勝手に動かさない
@@ -443,7 +391,6 @@ impl Render for HistoryView {
             .bg(rgb(0x1e2025))
             .text_color(rgb(0xe3e5e8))
             .text_sm()
-            .child(toolbar)
             .child(list)
             .child(div().flex_none().px_2().py_1().bg(rgb(0x17191d)).text_xs().child(self.status()))
     }
