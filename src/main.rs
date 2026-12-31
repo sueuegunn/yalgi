@@ -11,6 +11,7 @@ mod history_view;
 mod lines;
 mod overview;
 mod repo_list;
+mod scrollbar;
 mod settings;
 mod storage;
 mod text_field;

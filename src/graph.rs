@@ -295,6 +295,11 @@ pub struct RowGraph {
 }
 
 impl RowGraph {
+    /// この行に出ているいちばん右の列
+    pub fn last_lane(&self) -> u16 {
+        self.incoming.iter().chain(&self.outgoing).chain(&self.passing).copied().fold(self.node, u16::max)
+    }
+
     /// この行の下端に出ている線
     pub fn below(&self) -> Vec<u16> {
         let own = self.outgoing.iter().filter(|lane| !self.passing.contains(lane));
@@ -485,13 +490,6 @@ mod tests {
     }
 
     #[test]
-    fn branches_that_only_catch_up_with_the_trunk_are_not_related() {
-        // 0-3-4 が幹。2 は幹から分かれ、1 はその 2 から分かれて、幹の 3 を取り込み直した
-        let graph = graph::<&[u32]>(&[&[3], &[2, 3], &[4], &[4], &[]]);
-        assert_eq!(Highlight::new(&graph, oid(0), &[oid(0)]).related, [true, false, false, true, true]);
-    }
-
-    #[test]
     fn branches_merged_into_the_origin_are_not_related() {
         // 1-3-5-7 が幹。0 は 3 から分かれ、2 を取り込んだ。2 は 4 を取り込んでいる。
         // 幹は、0 が分かれる前に 6 をマージした
@@ -500,6 +498,13 @@ mod tests {
         assert_eq!(related(0), [true, true, true, true, true, true, false, true]);
         // 幹を選んだときは、幹にマージされた枝も目立たせる
         assert_eq!(related(1), [false, true, false, true, false, true, true, true]);
+    }
+
+    #[test]
+    fn branches_that_only_catch_up_with_the_trunk_are_not_related() {
+        // 0-3-4 が幹。2 は幹から分かれ、1 はその 2 から分かれて、幹の 3 を取り込み直した
+        let graph = graph::<&[u32]>(&[&[3], &[2, 3], &[4], &[4], &[]]);
+        assert_eq!(Highlight::new(&graph, oid(0), &[oid(0)]).related, [true, false, false, true, true]);
     }
 
     #[test]

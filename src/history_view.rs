@@ -9,9 +9,10 @@ use std::{
 use futures::{StreamExt as _, channel::mpsc};
 use git2::{Oid, Repository};
 use gpui::{
-    AnyElement, App, Context, DispatchPhase, Div, EventEmitter, FocusHandle, KeyDownEvent, MouseExitEvent,
-    MouseMoveEvent, ScrollDelta, ScrollEvent, SharedString, UniformListScrollHandle, Window, canvas, div, point,
-    prelude::*, px, rgb, rgba, uniform_list,
+    Along, AnyElement, App, Axis, Bounds, Context, DispatchPhase, Div, EventEmitter, FocusHandle, KeyDownEvent,
+    MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollDelta, ScrollEvent,
+    SharedString, UniformListScrollHandle, Window, canvas, div, fill, point, prelude::*, px, rgb, rgba, size,
+    uniform_list,
 };
 
 use crate::{
@@ -19,10 +20,13 @@ use crate::{
     date::Date,
     fonts,
     graph::{self, Highlight, RowGraph},
-    graph_paint::{BACKGROUND, DIM_OPACITY, GRAPH_WIDTH, lane_center, lane_color, paint_graph, paint_lines},
+    graph_paint::{
+        BACKGROUND, DIM_OPACITY, GRAPH_WIDTH, LANE_WIDTH, lane_center, lane_color, paint_graph, paint_lines,
+    },
     history::{self, Branch, Event, History, Refs},
     lines::{self, Line, Lines},
     overview::Overview,
+    scrollbar,
     settings::{Settings, ViewMode},
 };
 
@@ -55,6 +59,16 @@ struct RowText {
 enum Jump {
     Oldest,
     Commit(Oid),
+}
+
+/// スクロールバーのつまみをつかんでいる状態
+#[derive(Clone, Copy)]
+struct BarDrag {
+    axis: Axis,
+    /// つまみの始まりから、つかんだところまで
+    grab: f32,
+    /// つかんだときの全体の長さ。動かしている間に変わっても、つまみが飛ばないように使い続ける
+    total: f32,
 }
 
 enum LoadState {
@@ -98,6 +112,11 @@ pub struct HistoryView {
     scroll: UniformListScrollHandle,
     /// 一覧に欠けずに収まる行の数
     visible_lines: usize,
+    /// グラフを右へスクロールした長さ
+    graph_scroll: f32,
+    /// いま見えている行の枝が、すべて収まる幅
+    graph_content: f32,
+    bar_drag: Option<BarDrag>,
     /// マウスが、一覧の見えている範囲の何行目にあるか
     mouse_line: Option<usize>,
     /// まだ 1 行に満たない、スクロールの端数
@@ -162,6 +181,9 @@ impl HistoryView {
             texts: HashMap::new(),
             scroll: UniformListScrollHandle::new(),
             visible_lines: 0,
+            graph_scroll: 0.,
+            graph_content: 0.,
+            bar_drag: None,
             mouse_line: None,
             scroll_rest: 0.,
             focus: cx.focus_handle(),
@@ -377,6 +399,16 @@ impl HistoryView {
     }
 
     fn on_scroll(&mut self, delta: ScrollDelta, cx: &mut Context<Self>) {
+        let (x, y) = match delta {
+            ScrollDelta::Lines(delta) => (delta.x * LANE_WIDTH, delta.y * ROW_HEIGHT),
+            ScrollDelta::Pixels(delta) => (delta.x.into(), delta.y.into()),
+        };
+        if x.abs() > y.abs() {
+            // いまの位置より右に枝がなくても、勝手に戻さない
+            let end = (self.graph_content - GRAPH_WIDTH).max(self.graph_scroll);
+            self.graph_scroll = (self.graph_scroll - x).clamp(0., end);
+            return cx.notify();
+        }
         let lines = match delta {
             ScrollDelta::Lines(delta) => delta.y,
             ScrollDelta::Pixels(delta) => delta.y / px(ROW_HEIGHT),
@@ -391,6 +423,115 @@ impl HistoryView {
         self.set_top_line(self.top_line().saturating_add_signed(-whole as isize));
         // 待っている間に自分でスクロールしたら、あとから勝手に動かさない
         self.jump = None;
+        cx.notify();
+    }
+
+    fn measure_graph(&mut self) {
+        let end = (self.top_line() + self.visible_lines + 1).min(self.lines.len());
+        let top = self.top_line().min(end);
+        self.graph_content = if top == end {
+            0.
+        } else {
+            let rows = self.lines.at(top).row()..self.lines.at(end - 1).row() + 1;
+            let last = graph::rows(&self.shown().chunks, rows, None).iter().map(RowGraph::last_lane).max();
+            LANE_WIDTH * last.map_or(0., |lane| f32::from(lane) + 1.)
+        };
+    }
+
+    /// スクロールバー。動かす必要がなければ `None`
+    fn render_bar(&self, axis: Axis, cx: &mut Context<Self>) -> Option<Div> {
+        let (shown, total, position) = match axis {
+            Axis::Horizontal => {
+                (GRAPH_WIDTH, self.graph_content.max(self.graph_scroll + GRAPH_WIDTH), self.graph_scroll)
+            }
+            Axis::Vertical => (self.visible_lines as f32, self.lines.len() as f32, self.top_line() as f32),
+        };
+        let drag = self.bar_drag.filter(|drag| drag.axis == axis);
+        let total = drag.map_or(total, |drag| drag.total);
+        if total <= shown {
+            return None;
+        }
+        let view = cx.entity();
+        // 軸に沿った、バーの始まりからの距離と、バーの長さ
+        let along = move |position: Point<Pixels>, bounds: Bounds<Pixels>| -> f32 {
+            (position.along(axis) - bounds.origin.along(axis)).into()
+        };
+        let bar = canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                let track: f32 = bounds.size.along(axis).into();
+                let Some((start, length)) = scrollbar::thumb(track, shown, total, position) else { return };
+                let area = match axis {
+                    Axis::Horizontal => {
+                        Bounds::new(point(bounds.left() + px(start), bounds.top() + px(1.)), size(px(length), px(4.)))
+                    }
+                    Axis::Vertical => {
+                        Bounds::new(point(bounds.right() - px(7.), bounds.top() + px(start)), size(px(6.), px(length)))
+                    }
+                };
+                let color = if drag.is_some() { rgb(0x8a909c) } else { rgb(0x555b66) };
+                window.paint_quad(fill(area, color).corner_radii(px(2.)));
+
+                let pressed = view.clone();
+                window.on_mouse_event(move |event: &MouseDownEvent, phase, _, cx| {
+                    if phase != DispatchPhase::Capture
+                        || event.button != MouseButton::Left
+                        || !bounds.contains(&event.position)
+                    {
+                        return;
+                    }
+                    // 下にある行を選ばない
+                    cx.stop_propagation();
+                    let at = along(event.position, bounds);
+                    // つまみの外を押したら、そこがつまみの真ん中になるように動かす
+                    let grab = if (start..start + length).contains(&at) { at - start } else { length / 2. };
+                    pressed.update(cx, |this, cx| {
+                        this.bar_drag = Some(BarDrag { axis, grab, total });
+                        this.drag_bar(axis, scrollbar::position_at(track, shown, total, at - grab), cx);
+                    });
+                });
+                let Some(drag) = drag else { return };
+                let moved = view.clone();
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                    if phase != DispatchPhase::Capture {
+                        return;
+                    }
+                    moved.update(cx, |this, cx| {
+                        if event.pressed_button == Some(MouseButton::Left) {
+                            let start = along(event.position, bounds) - drag.grab;
+                            this.drag_bar(axis, scrollbar::position_at(track, shown, total, start), cx);
+                        } else {
+                            // ウィンドウの外で離した
+                            this.bar_drag = None;
+                            cx.notify();
+                        }
+                    });
+                });
+                window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Capture {
+                        view.update(cx, |this, cx| {
+                            this.bar_drag = None;
+                            cx.notify();
+                        });
+                    }
+                });
+            },
+        );
+        let place = div().absolute().top_0().child(bar.size_full());
+        Some(match axis {
+            Axis::Horizontal => place.left(px(ROW_PADDING)).w(px(GRAPH_WIDTH)).h(px(8.)),
+            Axis::Vertical => place.right_0().h_full().w(px(ROW_PADDING)),
+        })
+    }
+
+    fn drag_bar(&mut self, axis: Axis, position: f32, cx: &mut Context<Self>) {
+        match axis {
+            Axis::Horizontal => self.graph_scroll = position,
+            Axis::Vertical => {
+                self.set_top_line(position.round() as usize);
+                self.jump = None;
+            }
+        }
         cx.notify();
     }
 
@@ -626,6 +767,7 @@ impl HistoryView {
     fn render_rows(&mut self, range: Range<usize>, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let gray = rgb(0xa0a4ab);
         let scale = window.scale_factor();
+        let scroll = self.graph_scroll;
         // 最後に足した空の行
         let blank = range.end > self.lines.len();
         let range = range.start..range.end.min(self.lines.len());
@@ -696,19 +838,21 @@ impl HistoryView {
                         cx.notify();
                     }));
                 if let (Some(count), None) = (gap, names) {
-                    return pin(index, base.child(render_gap(graph, count, false)).into_any_element());
+                    return pin(index, base.child(render_gap(graph, count, scroll)).into_any_element());
                 }
                 if let Some((_, nth)) = names {
                     let ends = &self.name_ends[&oid];
                     let start = if nth == 0 { 0 } else { ends[nth - 1] };
                     let names = self.render_names(oid, start..ends[nth], cx);
                     let graph = match gap {
-                        Some(count) => render_gap(graph, count, true).into_any_element(),
+                        Some(count) => render_gap(graph, count, scroll).into_any_element(),
                         None => {
                             let lanes = graph.below();
                             canvas(
                                 |_, _, _| (),
-                                move |bounds, _, window, _| paint_lines(&lanes, &graph.dim_below, bounds, window),
+                                move |bounds, _, window, _| {
+                                    paint_lines(&lanes, &graph.dim_below, scroll, bounds, window)
+                                },
                             )
                             .flex_none()
                             .w(px(GRAPH_WIDTH))
@@ -736,10 +880,13 @@ impl HistoryView {
                 base.relative()
                     .child(separator)
                     .child(
-                        canvas(|_, _, _| (), move |bounds, _, window, _| paint_graph(&graph, false, bounds, window))
-                            .flex_none()
-                            .w(px(GRAPH_WIDTH))
-                            .h_full(),
+                        canvas(
+                            |_, _, _| (),
+                            move |bounds, _, window, _| paint_graph(&graph, false, scroll, bounds, window),
+                        )
+                        .flex_none()
+                        .w(px(GRAPH_WIDTH))
+                        .h_full(),
                     )
                     .child(
                         div()
@@ -867,11 +1014,12 @@ fn render_day(date: &Date, shown_parts: [bool; 3]) -> Div {
         .children(parts.map(|(part, shown)| div().when(!shown, |this| this.invisible()).child(part.clone())))
 }
 
-/// 省いたコミットをまとめた行のグラフ。縦の 3 点と、その右に数だけを出す。`named` は、右に名前が並ぶ行か。
-fn render_gap(graph: RowGraph, count: u32, named: bool) -> impl IntoElement {
+/// 省いたコミットをまとめた行のグラフ。縦の 3 点と、その横に数だけを出す。枝が見えないところにあれば、数も出さない。
+fn render_gap(graph: RowGraph, count: u32, scroll: f32) -> impl IntoElement {
     let color = lane_color(graph.node, graph.dim_node);
-    let center = lane_center(graph.node);
-    let label = if center.is_some() { count.to_string() } else { format!("⋮ {count}") };
+    let center = lane_center(graph.node, scroll);
+    let label = count.to_string();
+    let label_width = 8. * label.len() as f32 + 6.;
     div()
         .relative()
         .flex()
@@ -880,19 +1028,21 @@ fn render_gap(graph: RowGraph, count: u32, named: bool) -> impl IntoElement {
         .w(px(GRAPH_WIDTH))
         .h_full()
         .child(
-            canvas(|_, _, _| (), move |bounds, _, window, _| paint_graph(&graph, true, bounds, window))
+            canvas(|_, _, _| (), move |bounds, _, window, _| paint_graph(&graph, true, scroll, bounds, window))
                 .absolute()
                 .size_full(),
         )
-        .child(
+        .children(center.map(|center| {
             // 全体の背景と同じ色なので、線に重なったところだけ、線が薄く透けて見える
             div()
                 .absolute()
-                .map(|this| match center {
-                    Some(center) => this.left(px(center + 3.)),
-                    // 幅に収まらない列なら、グラフの右に出す。名前と重なるときは、グラフの右端に収める
-                    None if named => this.right_0(),
-                    None => this.left(px(GRAPH_WIDTH)),
+                .map(|this| {
+                    // 右に置くと名前に重なるなら、線の左に置く
+                    if center + 3. + label_width > GRAPH_WIDTH + ROW_GAP {
+                        this.right(px(GRAPH_WIDTH - center + 3.))
+                    } else {
+                        this.left(px(center + 3.))
+                    }
                 })
                 .px(px(3.))
                 .rounded_full()
@@ -901,8 +1051,8 @@ fn render_gap(graph: RowGraph, count: u32, named: bool) -> impl IntoElement {
                 .line_height(px(14.))
                 .whitespace_nowrap()
                 .text_color(color)
-                .child(label),
-        )
+                .child(label)
+        }))
 }
 
 impl Render for HistoryView {
@@ -912,6 +1062,7 @@ impl Render for HistoryView {
         self.visible_lines =
             ((f32::from(window.viewport_size().height) - ROW_HEIGHT - FOOTER_HEIGHT) / ROW_HEIGHT) as usize;
         self.set_top_line(self.top_line());
+        self.measure_graph();
         // 最後の行の下にも余りを空けられるように、空の行を 1 つ足す
         let count = if self.lines.len() == 0 { 0 } else { self.lines.len() + 1 };
         let list =
@@ -934,7 +1085,10 @@ impl Render for HistoryView {
                         let line = bounds
                             .contains(&event.position)
                             .then(|| ((event.position.y - bounds.top()) / px(ROW_HEIGHT)) as usize);
-                        moved.update(cx, |this, cx| this.set_mouse_line(line, cx));
+                        moved.update(cx, |this, cx| {
+                            let line = line.filter(|_| this.bar_drag.is_none());
+                            this.set_mouse_line(line, cx)
+                        });
                     }
                 });
                 window.on_mouse_event(move |_: &MouseExitEvent, phase, _, cx| {
@@ -960,7 +1114,10 @@ impl Render for HistoryView {
                     .flex_1()
                     .min_h_0()
                     .child(list)
-                    .child(scroll_area.absolute().top_0().left_0().size_full()),
+                    .child(scroll_area.absolute().top_0().left_0().size_full())
+                    // 出たり消えたりしても行が上下に動かないように、一覧の上に重ねる
+                    .children(self.render_bar(Axis::Horizontal, cx))
+                    .children(self.render_bar(Axis::Vertical, cx)),
             )
             .child(
                 div()
