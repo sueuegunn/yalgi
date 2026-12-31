@@ -11,7 +11,7 @@ use git2::{Oid, Repository};
 use gpui::{
     Along, AnyElement, App, Axis, Bounds, Context, DispatchPhase, Div, EventEmitter, FocusHandle, KeyDownEvent,
     MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollDelta, ScrollEvent,
-    SharedString, UniformListScrollHandle, Window, canvas, div, fill, point, prelude::*, px, rgb, rgba, size,
+    SharedString, UniformListScrollHandle, Window, canvas, div, fill, point, prelude::*, px, rgb, rgba, size, svg,
     uniform_list,
 };
 
@@ -23,7 +23,7 @@ use crate::{
     graph_paint::{
         BACKGROUND, DIM_OPACITY, GRAPH_WIDTH, LANE_WIDTH, lane_center, lane_color, paint_graph, paint_lines,
     },
-    history::{self, Branch, Event, History, Refs},
+    history::{self, Branch, Event, History, Label, LabelKind, Refs},
     lines::{self, Line, Lines},
     overview::Overview,
     scrollbar,
@@ -35,6 +35,9 @@ const ROW_HEIGHT: f32 = 24.;
 const NAME_PADDING: f32 = 4.;
 const NAME_GAP: f32 = 4.;
 const NAME_SIZE: f32 = 12.;
+/// 名前に付けるアイコンの大きさと、文字との間隔
+const ICON_SIZE: f32 = 12.;
+const ICON_GAP: f32 = 3.;
 /// 行の左右の余白と、グラフと文字の間隔
 const ROW_PADDING: f32 = 8.;
 const ROW_GAP: f32 = 8.;
@@ -316,14 +319,15 @@ impl HistoryView {
         let text_system = cx.text_system();
         let font = text_system.resolve_font(&fonts::ui());
         let char_widths = &mut self.char_widths;
-        let mut measure = |name: &String| {
-            let text: f32 = name
+        let mut measure = |label: &Label| {
+            let text: f32 = label
+                .name
                 .chars()
                 .map(|c| {
                     *char_widths.entry(c).or_insert_with(|| text_system.layout_width(font, px(NAME_SIZE), c).into())
                 })
                 .sum();
-            text.ceil() + 1. + NAME_PADDING * 2.
+            text.ceil() + 1. + NAME_PADDING * 2. + (ICON_SIZE + ICON_GAP) * icons(label).count() as f32
         };
         let labels = &self.history.refs.labels;
         labels.iter().map(|(oid, names)| (*oid, lines::wrap(names.iter().map(&mut measure), NAME_GAP, max))).collect()
@@ -351,8 +355,8 @@ impl HistoryView {
     fn reset_branch(&mut self, name: Option<String>) {
         self.branch = name.and_then(|name| {
             let labels = &self.history.refs.labels;
-            let (tip, _) = labels.iter().find(|(_, names)| names.contains(&name))?;
-            let is_trunk = |names: &Vec<String>| names.iter().any(|name| TRUNK_NAMES.contains(&&**name));
+            let (tip, _) = labels.iter().find(|(_, names)| names.iter().any(|label| label.is(&name)))?;
+            let is_trunk = |names: &[Label]| names.iter().any(|label| TRUNK_NAMES.iter().any(|name| label.is(name)));
             let trunks: Vec<_> = labels.iter().filter(|(_, names)| is_trunk(names)).map(|(oid, _)| *oid).collect();
             let highlight = Highlight::new(&self.shown().chunks, *tip, &trunks);
             Some((name, highlight))
@@ -610,26 +614,40 @@ impl HistoryView {
     fn render_names(&self, oid: Oid, range: Range<usize>, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let names = self.history.refs.labels[&oid][range].iter().cloned().enumerate();
         names
-            .map(|(index, name)| {
-                let active = self.branch() == Some(&*name);
-                let label = name.clone();
+            .map(|(index, label)| {
+                let active = self.branch().is_some_and(|name| label.is(name));
+                // 選択中の行の青に埋もれない色にする
+                let (color, hover) = match label.kind {
+                    LabelKind::Head | LabelKind::Local => (0x3b5a3f, 0x4d7553),
+                    LabelKind::Remote => (0x57467d, 0x6d5a99),
+                    LabelKind::Tag => (0x4a4e57, 0x5e636e),
+                };
+                let text = if active { rgb(0x17191d) } else { rgb(0xe3e5e8) };
+                let icons = icons(&label).map(|data| svg().flex_none().data(data).size(px(ICON_SIZE)).text_color(text));
+                let name = label.name.clone();
                 // 1 つで幅を超える名前だけは、末尾を省略する
                 div()
                     .id(index)
                     .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(ICON_GAP))
                     .max_w(px(self.names_width))
-                    .truncate()
                     .px(px(NAME_PADDING))
                     .rounded_sm()
                     .cursor_pointer()
-                    .when(active, |this| this.bg(rgb(BRANCH_COLOR)).text_color(rgb(0x17191d)))
-                    .when(!active, |this| this.bg(rgb(0x3b5a3f)).hover(|this| this.bg(rgb(0x4d7553))))
+                    .text_color(text)
+                    .when(active, |this| this.bg(rgb(BRANCH_COLOR)))
+                    .when(!active, |this| this.bg(rgb(color)).hover(|this| this.bg(rgb(hover))))
                     .text_size(px(NAME_SIZE))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
-                        this.toggle_branch(&name, cx);
+                        // まとめたリモートの名前で選んであっても、もう一度押せば解除する
+                        let selected = this.branch().filter(|name| label.is(name)).map(str::to_owned);
+                        this.toggle_branch(selected.as_deref().unwrap_or(&label.name), cx);
                     }))
-                    .child(label)
+                    .children(icons)
+                    .child(div().min_w_0().truncate().child(name))
                     .into_any_element()
             })
             .collect()
@@ -980,6 +998,13 @@ impl HistoryView {
             self.state = LoadState::Failed(format!("could not write the benchmark result: {error}"));
         }
     }
+}
+
+/// 名前の前に付けるアイコン。ローカルは PC、リモートは雲。両方をまとめた名前には両方を付ける。
+fn icons(label: &Label) -> impl Iterator<Item = &'static [u8]> + use<> {
+    let local = (label.kind == LabelKind::Local).then_some(&include_bytes!("../assets/local.svg")[..]);
+    let remote = label.kind == LabelKind::Remote || label.remote.is_some();
+    local.into_iter().chain(remote.then_some(&include_bytes!("../assets/remote.svg")[..]))
 }
 
 /// 列の見出し。列の幅と間隔は、コミットの行と揃える。

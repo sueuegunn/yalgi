@@ -24,10 +24,37 @@ const EMIT_INTERVAL: Duration = Duration::from_millis(100);
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Refs {
     /// コミットごとの名前。すべてのコミットは、このどれかから辿り着ける
-    pub labels: HashMap<Oid, Vec<String>>,
+    pub labels: HashMap<Oid, Vec<Label>>,
     /// ローカルブランチ。最近コミットされた順
     pub branches: Vec<Branch>,
     shallow: HashSet<Oid>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LabelKind {
+    Head,
+    Local,
+    Remote,
+    Tag,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Label {
+    pub name: String,
+    pub kind: LabelKind,
+    /// ローカルブランチと同じコミットにあるので、1 つにまとめたリモートブランチの名前
+    pub remote: Option<String>,
+}
+
+impl Label {
+    fn new(name: String, kind: LabelKind) -> Self {
+        Self { name, kind, remote: None }
+    }
+
+    /// まとめたリモートブランチも含めて、`name` を指すか
+    pub fn is(&self, name: &str) -> bool {
+        self.name == name || self.remote.as_deref() == Some(name)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -141,7 +168,7 @@ fn read_refs(repo: &Repository) -> Result<Refs, git2::Error> {
     // コミットがまだないリポジトリでは HEAD を解決できない
     let head = repo.head().ok();
     if let Some(commit) = head.as_ref().and_then(|head| head.peel_to_commit().ok()) {
-        refs.labels.entry(commit.id()).or_default().push("HEAD".into());
+        refs.labels.entry(commit.id()).or_default().push(Label::new("HEAD".into(), LabelKind::Head));
     }
     for reference in repo.references()?.flatten() {
         if !(reference.is_branch() || reference.is_remote() || reference.is_tag()) {
@@ -158,10 +185,45 @@ fn read_refs(repo: &Repository) -> Result<Refs, git2::Error> {
                 current: head.as_ref().is_some_and(|head| head.name_bytes() == reference.name_bytes()),
             });
         }
-        refs.labels.entry(commit.id()).or_default().push(name);
+        let kind = match () {
+            _ if reference.is_branch() => LabelKind::Local,
+            _ if reference.is_remote() => LabelKind::Remote,
+            _ => LabelKind::Tag,
+        };
+        refs.labels.entry(commit.id()).or_default().push(Label::new(name, kind));
     }
+    refs.labels.values_mut().for_each(|labels| merge_remotes(labels, |name| remote_name(repo, name)));
     refs.branches.sort_by(|a, b| b.time.cmp(&a.time).then_with(|| a.name.cmp(&b.name)));
     Ok(refs)
+}
+
+/// ローカルブランチに対応する、リモートブランチの名前。別の名前のブランチを追跡しているときは、対応するとはみなさない。
+fn remote_name(repo: &Repository, branch: &str) -> String {
+    let upstream = repo.branch_upstream_name(&format!("refs/heads/{branch}")).ok();
+    upstream
+        .and_then(|name| Some(std::str::from_utf8(&name).ok()?.strip_prefix("refs/remotes/")?.to_owned()))
+        .filter(|name| name.strip_suffix(branch).is_some_and(|remote| remote.ends_with('/')))
+        .unwrap_or_else(|| format!("origin/{branch}"))
+}
+
+/// 同じコミットにあるローカルブランチとリモートブランチを、1 つにまとめる。
+fn merge_remotes(labels: &mut Vec<Label>, remote_name: impl Fn(&str) -> String) {
+    // 片方しかないコミットがほとんどなので、設定を読む前に除く
+    let has = |labels: &[Label], kind| labels.iter().any(|label| label.kind == kind);
+    if !has(labels, LabelKind::Local) || !has(labels, LabelKind::Remote) {
+        return;
+    }
+    let locals: Vec<_> = labels.iter().filter(|it| it.kind == LabelKind::Local).map(|it| it.name.clone()).collect();
+    for local in locals {
+        let remote = remote_name(&local);
+        let Some(index) = labels.iter().position(|it| it.kind == LabelKind::Remote && it.name == remote) else {
+            continue;
+        };
+        labels.remove(index);
+        if let Some(label) = labels.iter_mut().find(|it| it.kind == LabelKind::Local && it.name == local) {
+            label.remote = Some(remote);
+        }
+    }
 }
 
 /// shallow clone の境界。ここから先の親は `git log` と同じく無いものとして扱う。
@@ -500,6 +562,53 @@ mod tests {
     }
 
     #[test]
+    fn merges_remote_branches_only_with_their_local_branch() {
+        use LabelKind::*;
+        let mut labels: Vec<_> = [
+            ("HEAD", Head),
+            ("feature", Local),
+            ("main", Local),
+            ("fork/main", Remote),
+            ("origin/HEAD", Remote),
+            ("origin/main", Remote),
+            ("origin/feature", Tag),
+        ]
+        .map(|(name, kind)| Label::new(name.into(), kind))
+        .into();
+        merge_remotes(&mut labels, |name| format!("origin/{name}"));
+        let names: Vec<_> = labels.iter().map(|it| (&*it.name, it.remote.as_deref())).collect();
+        assert_eq!(
+            names,
+            [
+                ("HEAD", None),
+                ("feature", None),
+                ("main", Some("origin/main")),
+                ("fork/main", None),
+                ("origin/HEAD", None),
+                ("origin/feature", None),
+            ]
+        );
+        assert!(labels[2].is("main") && labels[2].is("origin/main") && !labels[2].is("fork/main"));
+    }
+
+    #[test]
+    fn finds_the_remote_branch_of_a_local_branch() {
+        let dir = std::env::temp_dir().join(format!("yalgi-upstream-{}", std::process::id()));
+        let repo = Repository::init(&dir).unwrap();
+        let mut config = repo.config().unwrap();
+        config.set_str("remote.fork.url", "https://example.com/fork.git").unwrap();
+        config.set_str("remote.fork.fetch", "+refs/heads/*:refs/remotes/fork/*").unwrap();
+        for (branch, target) in [("same", "same"), ("other", "main")] {
+            config.set_str(&format!("branch.{branch}.remote"), "fork").unwrap();
+            config.set_str(&format!("branch.{branch}.merge"), &format!("refs/heads/{target}")).unwrap();
+        }
+        let names = ["same", "other", "untracked"].map(|branch| remote_name(&repo, branch));
+        drop((config, repo));
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(names, ["fork/same", "origin/other", "origin/untracked"]);
+    }
+
+    #[test]
     fn parses_commit_header() {
         let header = parse_header(
             b"tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\n\
@@ -531,7 +640,7 @@ mod tests {
         let order: Vec<Oid> = (0..history.len()).map(|row| history.oid(row)).collect();
         assert_eq!(order, [merge.id(), right.id(), left.id(), base.id()]);
         assert_eq!(history.time(1), 120);
-        assert_eq!(history.refs.labels[&merge.id()], ["work"]);
+        assert_eq!(history.refs.labels[&merge.id()], [Label::new("work".into(), LabelKind::Local)]);
 
         // 変更がなければ何も返さない
         assert!(check_update(&dir, &history.refs).unwrap().is_none());

@@ -6,7 +6,7 @@ use git2::Oid;
 
 use crate::{
     graph::{ChunkBuilder, MISSING_PARENT},
-    history::History,
+    history::{History, Label},
 };
 
 #[derive(Default)]
@@ -32,7 +32,7 @@ struct Node {
 
 impl Overview {
     /// `history` は、子が必ず親より先に並んでいること。`labels` にあるコミットは省かない。
-    pub fn new(history: &History, labels: &HashMap<Oid, Vec<String>>) -> Self {
+    pub fn new(history: &History, labels: &HashMap<Oid, Vec<Label>>) -> Self {
         let commits = || {
             history.chunks.iter().flat_map(|chunk| (0..chunk.ids.len()).map(move |row| (&**chunk, row, chunk.ids[row])))
         };
