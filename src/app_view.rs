@@ -5,12 +5,13 @@ use std::{
     ops::Range,
     path::{Path, PathBuf},
     sync::Arc,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use gpui::{
-    ClickEvent, Context, DispatchPhase, Div, DragMoveEvent, Entity, ScrollEvent, SharedString, Stateful, Subscription,
-    Svg, UniformListScrollHandle, Window, canvas, div, prelude::*, px, rgb, svg, uniform_list,
+    Animation, AnimationExt as _, AnyElement, App, ClickEvent, Context, DispatchPhase, Div, DragMoveEvent, Entity,
+    MouseDownEvent, ScrollEvent, SharedString, Stateful, Subscription, Svg, UniformListScrollHandle, Window, canvas,
+    div, ease_out_quint, prelude::*, px, rgb, svg, uniform_list,
 };
 
 use crate::{
@@ -22,11 +23,19 @@ use crate::{
     repo_list::RepoList,
     scrollbar::Wheel,
     settings::Settings,
+    text_field::{FieldEvent, TextField},
     workspace::{Workspaces, folder_name},
 };
 
 pub const SIDEBAR_WIDTH: f32 = 230.;
 const BRANCH_HEIGHT: f32 = 24.;
+/// 検索の欄に入れられる文字数
+const SEARCH_CHARS: usize = 100;
+/// 広げた検索の欄の幅。右端のアイコンも含む
+const SEARCH_WIDTH: f32 = 166.;
+const SEARCH_ICON: f32 = 22.;
+/// 虫眼鏡の絵の右端を、下に並ぶブランチの数の右端に揃えるため、アイコンの余白のぶん右へずらす
+const SEARCH_SHIFT: f32 = 6.;
 /// フォルダの中を、右へずらす幅
 const BRANCH_INDENT: f32 = 12.;
 
@@ -54,6 +63,16 @@ impl Render for DraggedRepo {
     }
 }
 
+/// ブランチの検索
+struct BranchSearch {
+    field: Entity<TextField>,
+    /// 検索の結果の中で、開け閉めを変えたフォルダ
+    toggled: HashSet<Group>,
+    /// 検索を始める前の `branch_top`
+    top_before: usize,
+    _subscription: Subscription,
+}
+
 pub struct AppView {
     repos: RepoList,
     /// ドラッグ中のリポジトリを離したら入る、すき間の番号。離しても並びが変わらないなら `None`
@@ -78,6 +97,8 @@ pub struct AppView {
     branch_list: UniformListScrollHandle,
     /// リポジトリごとの、初めの状態から開け閉めを変えたフォルダ
     toggled: HashMap<PathBuf, HashSet<Group>>,
+    /// 検索の欄を閉じている間は `None`
+    search: Option<BranchSearch>,
     settings: Settings,
     /// 設定の保存先。`None` なら保存しない
     settings_file: Option<PathBuf>,
@@ -111,6 +132,7 @@ impl AppView {
             branch_wheel: Wheel::default(),
             branch_list: UniformListScrollHandle::new(),
             toggled: HashMap::new(),
+            search: None,
             error: None,
             started,
             bench,
@@ -197,6 +219,7 @@ impl AppView {
         self.history = None;
         self.branch_rows = None;
         self.branch_top = 0;
+        self.search = None;
         if let Some(path) = self.repos.active_path() {
             let (path, started, bench) = (path.to_owned(), self.started, self.bench.take());
             let history = cx.new(|cx| HistoryView::new(path, self.settings, started, bench, cx));
@@ -358,15 +381,64 @@ impl AppView {
             self.history.as_ref().map(|(history, _)| history.read(cx).branches().clone()).unwrap_or_default();
         if self.branch_rows.is_none() || !Arc::ptr_eq(&branches, &self.branches) {
             let toggled = self.repos.active_path().and_then(|path| self.toggled.get(path));
-            self.branch_rows = Some(branch_tree::rows(&branches, toggled.unwrap_or(&HashSet::new())));
+            let rows = match &self.search {
+                Some(search) if !self.query(cx).is_empty() => {
+                    branch_tree::rows(&branches, self.query(cx), &search.toggled)
+                }
+                _ => branch_tree::rows(&branches, "", toggled.unwrap_or(&HashSet::new())),
+            };
+            self.branch_rows = Some(rows);
             self.branches = branches;
         }
     }
 
+    /// ブランチの検索に使う語。検索していなければ空
+    fn query<'a>(&self, cx: &'a App) -> &'a str {
+        self.search.as_ref().map_or("", |search| search.field.read(cx).text().trim())
+    }
+
+    /// 検索の欄を開く。もう開いていれば閉じて、元の一覧に戻す。
+    fn toggle_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.branch_rows = None;
+        cx.notify();
+        if let Some(search) = self.search.take() {
+            self.branch_top = search.top_before;
+            // 右の画面のキー操作が、すぐ使えるようにする
+            if search.field.read(cx).focus.is_focused(window) {
+                let focus = match (&self.adding, &self.history) {
+                    (Some((adding, _)), _) => adding.read(cx).focus.clone(),
+                    (None, Some((history, _))) => history.read(cx).focus.clone(),
+                    (None, None) => return,
+                };
+                focus.focus(window, cx);
+            }
+            return;
+        }
+        let field = cx.new(|cx| {
+            let mut field = TextField::new("Search branches", SEARCH_CHARS, cx);
+            field.right_padding = SEARCH_ICON + 4.;
+            field
+        });
+        let subscription = cx.subscribe_in(&field, window, |this, _, event, window, cx| match event {
+            FieldEvent::Changed => this.update_search(cx),
+            FieldEvent::Submitted => {}
+            FieldEvent::Cancelled => this.toggle_search(window, cx),
+        });
+        field.read(cx).focus.clone().focus(window, cx);
+        let top_before = self.branch_top;
+        self.search = Some(BranchSearch { field, toggled: HashSet::new(), top_before, _subscription: subscription });
+    }
+
     /// `top` は、開け閉めしたあとの `branch_top`
     fn toggle_group(&mut self, group: &Group, top: usize, cx: &mut Context<Self>) {
-        let Some(path) = self.repos.active_path() else { return };
-        let toggled = self.toggled.entry(path.to_owned()).or_default();
+        let searching = !self.query(cx).is_empty();
+        let toggled = match &mut self.search {
+            Some(search) if searching => &mut search.toggled,
+            _ => {
+                let Some(path) = self.repos.active_path() else { return };
+                self.toggled.entry(path.to_owned()).or_default()
+            }
+        };
         if !toggled.remove(group) {
             toggled.insert(group.clone());
         }
@@ -407,7 +479,7 @@ impl AppView {
                     .when(line + 1 == stacked, |this| this.border_b_1().border_color(rgb(0x3a3e46)))
                     .hover(|this| this.bg(rgb(0x2a2d33)))
                     .cursor_pointer();
-                let label = div().flex_1().min_w_0().truncate().child(row.label.clone());
+                let label = div().flex_1().min_w_0().truncate();
                 let dot = || div().flex_none().w(px(12.)).text_color(rgb(0x7bc77e));
                 match &row.kind {
                     Kind::Group { group, count, open } => {
@@ -418,7 +490,8 @@ impl AppView {
                             .on_click(cx.listener(move |this, _, _, cx| this.toggle_group(&toggled, new_top, cx)))
                             .child(chevron(*open))
                             .when(row.parent.is_none(), |this| this.child(group_icon(group)))
-                            .child(label)
+                            // `/` でつながった長い名前は、終わりのほうが見分けに要る
+                            .child(label.text_ellipsis_start().child(row.label.clone()))
                             .when(hides(current), |this| this.child(dot().child("●")))
                             .child(div().flex_none().text_xs().text_color(rgb(0xa0a4ab)).child(count.to_string()))
                     }
@@ -435,11 +508,76 @@ impl AppView {
                                 })
                             })
                             .child(dot().when(branch.current, |this| this.child("●")))
-                            .child(label)
+                            .child(label.child(row.label.clone()))
                     }
                 }
             })
             .collect()
+    }
+
+    /// 検索の語が変わったので、一覧を先頭から出し直す。
+    fn update_search(&mut self, cx: &mut Context<Self>) {
+        self.branch_rows = None;
+        self.branch_top = 0;
+        if let Some(search) = &mut self.search {
+            search.toggled.clear();
+        }
+        cx.notify();
+    }
+
+    fn clear_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(search) = &self.search else { return };
+        search.field.update(cx, |field, cx| {
+            field.set_text(String::new(), cx);
+            field.focus.focus(window, cx);
+        });
+        self.update_search(cx);
+    }
+
+    /// 虫眼鏡のアイコン。押すと、アイコンの位置はそのままで、左へ検索の欄が広がる。
+    /// 何か入力してある間は、入力を消すバツ印に変わる。
+    fn render_search(&self, cx: &mut Context<Self>) -> AnyElement {
+        let clears = self.search.as_ref().is_some_and(|search| !search.field.read(cx).is_empty());
+        let image = if clears {
+            &include_bytes!("../assets/clear.svg")[..]
+        } else {
+            &include_bytes!("../assets/search.svg")[..]
+        };
+        let icon =
+            div()
+                .id("search")
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .size(px(SEARCH_ICON))
+                .rounded_sm()
+                .hover(|this| this.bg(rgb(0x3a3e46)))
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if clears { this.clear_search(window, cx) } else { this.toggle_search(window, cx) }
+                }))
+                .child(svg().data(image).size(px(14.)).text_color(rgb(0xe3e5e8)));
+        let Some(search) = &self.search else { return icon.mr(px(1. - SEARCH_SHIFT)).into_any_element() };
+        div()
+            .relative()
+            .flex_none()
+            .mr(px(-SEARCH_SHIFT))
+            .child(search.field.clone())
+            .child(icon.absolute().top(px(1.)).right(px(1.)))
+            .on_mouse_down_out(cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                // 見つけたブランチを続けて選べるように、一覧の中を押しても閉じない
+                let list = this.branch_list.0.borrow().base_handle.bounds();
+                if !list.contains(&event.position) {
+                    this.toggle_search(window, cx);
+                }
+            }))
+            .with_animation(
+                "search-field",
+                Animation::new(Duration::from_millis(120)).with_easing(ease_out_quint()),
+                |this, progress| this.w(px(SEARCH_ICON + (SEARCH_WIDTH - SEARCH_ICON) * progress)),
+            )
+            .into_any_element()
     }
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -470,6 +608,10 @@ impl AppView {
             .flex_1()
             .min_h_0()
             .child(list.size_full())
+            .when(count == 0 && !self.query(cx).is_empty(), |this| {
+                let note = div().absolute().top_0().left_0().px_2().text_xs().text_color(rgb(0xa0a4ab));
+                this.child(note.child("No matching branches"))
+            })
             .child(wheel_area.absolute().top_0().left_0().size_full());
         div()
             .flex()
@@ -514,7 +656,7 @@ impl AppView {
                     .on_drop(cx.listener(Self::drop_repo))
                     .children(repos),
             )
-            .child(header("Branch").border_t_1().border_color(rgb(0x2f3239)))
+            .child(header("Branch").border_t_1().border_color(rgb(0x2f3239)).child(self.render_search(cx)))
             .child(branches)
     }
 }

@@ -124,7 +124,7 @@ pub struct HistoryView {
     /// マウスが、一覧の見えている範囲の何行目にあるか
     mouse_line: Option<usize>,
     wheel: Wheel,
-    focus: FocusHandle,
+    pub focus: FocusHandle,
     started: Instant,
     bench: Option<Bench>,
 }

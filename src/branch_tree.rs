@@ -42,12 +42,22 @@ pub struct Row {
     pub kind: Kind,
 }
 
+/// `query` を空白で区切った語を、すべて名前に含むブランチだけを並べる。大文字と小文字は区別しない。
 /// `toggled` は、初めの状態から開け閉めを変えたもの。
-pub fn rows(branches: &[Branch], toggled: &HashSet<Group>) -> Vec<Row> {
-    let mut tree = Tree { toggled, rows: Vec::new() };
+pub fn rows(branches: &[Branch], query: &str, toggled: &HashSet<Group>) -> Vec<Row> {
+    let query = query.to_lowercase();
+    let words: Vec<_> = query.split_whitespace().collect();
+    let matches = |branch: &Branch| {
+        let name = branch.name.to_lowercase();
+        words.iter().all(|word| name.contains(word))
+    };
+    let mut tree = Tree { toggled, open_all: !words.is_empty(), rows: Vec::new() };
     for (remote, label) in [(false, "Local"), (true, "Remote")] {
-        let items: Vec<_> =
-            (0..).zip(branches).filter(|(_, it)| it.remote == remote).map(|(i, it)| (i, &*it.name)).collect();
+        let items: Vec<_> = (0..)
+            .zip(branches)
+            .filter(|(_, it)| it.remote == remote && matches(it))
+            .map(|(i, it)| (i, &*it.name))
+            .collect();
         if !items.is_empty() {
             tree.push_group(label, Group { remote, path: String::new() }, items, None);
         }
@@ -57,6 +67,8 @@ pub fn rows(branches: &[Branch], toggled: &HashSet<Group>) -> Vec<Row> {
 
 struct Tree<'a> {
     toggled: &'a HashSet<Group>,
+    /// 初めの状態で、すべてのフォルダを開いておくか
+    open_all: bool,
     rows: Vec<Row>,
 }
 
@@ -65,7 +77,7 @@ impl Tree<'_> {
     fn push_group(&mut self, label: &str, group: Group, items: Vec<(usize, &str)>, parent: Option<usize>) {
         let depth = parent.map_or(0, |parent| self.rows[parent].depth + 1);
         // リモートは数が多くなりやすいので、`origin` などの中のフォルダは閉じておく
-        let open = (!group.remote || depth < 2) != self.toggled.contains(&group);
+        let open = (self.open_all || !group.remote || depth < 2) != self.toggled.contains(&group);
         let index = self.rows.len();
         self.rows.push(Row {
             label: label.to_owned().into(),
@@ -192,11 +204,11 @@ mod tests {
             "  main",
             " fork/main",
         ];
-        assert_eq!(format(&rows(&branches, &toggled)), closed);
+        assert_eq!(format(&rows(&branches, "", &toggled)), closed);
 
         toggled.insert(Group { remote: true, path: "origin/dev/me".into() });
         toggled.insert(Group { remote: false, path: String::new() });
-        let opened = rows(&branches, &toggled);
+        let opened = rows(&branches, "", &toggled);
         let expected = ["+5 Local", "-4 Remote", " -3 origin", "  -2 dev/me", "   x", "   y/z", "  main", " fork/main"];
         assert_eq!(format(&opened), expected);
 
@@ -205,10 +217,26 @@ mod tests {
     }
 
     #[test]
+    fn shows_only_matching_branches() {
+        let names =
+            [("Fix/Login", false), ("main", false), ("o/dev/fix-a", true), ("o/dev/fix-b", true), ("o/x", true)];
+        let branches = branches(&names);
+        let search = |query, toggled: &HashSet<_>| format(&rows(&branches, query, toggled));
+        // 見つかったものが隠れないように、中のフォルダも開く
+        let found = ["-1 Local", " Fix/Login", "-2 Remote", " -2 o/dev", "  fix-a", "  fix-b"];
+        assert_eq!(search("fix", &HashSet::new()), found);
+        assert_eq!(search(" FIX  dev ", &HashSet::new()), found[2..]);
+        assert!(search("fix main", &HashSet::new()).is_empty());
+        let toggled = HashSet::from([Group { remote: true, path: "o/dev".into() }]);
+        assert_eq!(search("dev", &toggled), ["-2 Remote", " +2 o/dev"]);
+        assert_eq!(search(" ", &HashSet::new()), search("", &HashSet::new()));
+    }
+
+    #[test]
     fn stacks_the_folders_above_the_top() {
         let names = [("main", false), ("o/d/a", true), ("o/d/b", true), ("o/d/c", true), ("o/z", true), ("p/y", true)];
         let toggled = HashSet::from([Group { remote: true, path: "o/d".into() }]);
-        let rows = rows(&branches(&names), &toggled);
+        let rows = rows(&branches(&names), "", &toggled);
         // 0 Local, 1 main, 2 Remote, 3 o, 4 d, 5 a, 6 b, 7 c, 8 z, 9 p/y
         assert_eq!(visible(&rows, 0, 4), [0, 1, 2, 3]);
         assert_eq!(visible(&rows, 2, 5), [2, 3, 4, 5, 6]);

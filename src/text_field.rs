@@ -22,17 +22,31 @@ pub struct TextField {
     composing: String,
     placeholder: &'static str,
     max_chars: usize,
+    /// 文字を出さずに空けておく、右端の幅
+    pub right_padding: f32,
 }
 
 impl EventEmitter<FieldEvent> for TextField {}
 
 impl TextField {
     pub fn new(placeholder: &'static str, max_chars: usize, cx: &mut Context<Self>) -> Self {
-        Self { focus: cx.focus_handle(), text: String::new(), composing: String::new(), placeholder, max_chars }
+        Self {
+            focus: cx.focus_handle(),
+            text: String::new(),
+            composing: String::new(),
+            placeholder,
+            max_chars,
+            right_padding: 8.,
+        }
     }
 
     pub fn text(&self) -> &str {
         &self.text
+    }
+
+    /// 変換中の文字もないか
+    pub fn is_empty(&self) -> bool {
+        self.text.is_empty() && self.composing.is_empty()
     }
 
     /// 中身を入れ替える。`Changed` は送らない。
@@ -133,7 +147,7 @@ impl EntityInputHandler for TextField {
 impl Render for TextField {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focused = self.focus.is_focused(window);
-        let empty = self.text.is_empty() && self.composing.is_empty();
+        let empty = self.is_empty();
         let border = if focused { rgb(0x4f9cf9) } else { rgb(0x3a3e46) };
         let (entity, focus) = (cx.entity(), self.focus.clone());
         div()
@@ -149,16 +163,29 @@ impl Render for TextField {
             .overflow_hidden()
             .whitespace_nowrap()
             .h(px(24.))
-            .px_2()
+            .pl_2()
+            .pr(px(self.right_padding))
             .rounded_sm()
             .border_1()
             .border_color(border)
             .bg(rgb(0x1e2025))
             .cursor_text()
-            .when(empty, |this| this.child(div().text_color(rgb(0x7a7f87)).child(self.placeholder)))
-            .child(self.text.clone())
-            .child(div().underline().child(self.composing.clone()))
-            .when(focused && !empty, |this| this.child(div().w(px(1.)).h(px(14.)).bg(rgb(0xe3e5e8))))
+            .child(
+                // 収まらないときは、入力している末尾のほうを見せる
+                div().flex().flex_1().min_w_0().justify_end().overflow_hidden().child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .min_w_full()
+                        .when(empty, |this| this.child(div().text_color(rgb(0x7a7f87)).child(self.placeholder)))
+                        .child(self.text.clone())
+                        .child(div().underline().child(self.composing.clone()))
+                        .when(focused && !empty, |this| {
+                            this.child(div().flex_none().w(px(1.)).h(px(14.)).bg(rgb(0xe3e5e8)))
+                        }),
+                ),
+            )
             .child(
                 canvas(
                     |_, _, _| (),
