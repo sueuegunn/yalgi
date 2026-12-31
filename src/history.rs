@@ -13,7 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use git2::{ErrorCode, ObjectType, Odb, Oid, Repository};
+use git2::{ErrorCode, ObjectType, Odb, Oid, ReferenceType, Repository};
 
 use crate::graph::{CHUNK_ROWS, Chunk, ChunkBuilder, MISSING_PARENT, row_count};
 
@@ -25,8 +25,8 @@ const EMIT_INTERVAL: Duration = Duration::from_millis(100);
 pub struct Refs {
     /// コミットごとの名前。すべてのコミットは、このどれかから辿り着ける
     pub labels: HashMap<Oid, Vec<Label>>,
-    /// ローカルブランチ。最近コミットされた順
-    pub branches: Vec<Branch>,
+    /// ローカルとリモートのブランチ。最近コミットされた順
+    pub branches: Arc<[Branch]>,
     shallow: HashSet<Oid>,
 }
 
@@ -61,7 +61,8 @@ impl Label {
 pub struct Branch {
     pub name: String,
     pub oid: Oid,
-    time: i64,
+    pub time: i64,
+    pub remote: bool,
     pub current: bool,
 }
 
@@ -165,6 +166,7 @@ fn walk_repo(repo: &Repository, refs: &Refs, emit: Emit) -> Result<(), git2::Err
 
 fn read_refs(repo: &Repository) -> Result<Refs, git2::Error> {
     let mut refs = Refs { shallow: read_shallow(repo), ..Default::default() };
+    let mut branches = Vec::new();
     // コミットがまだないリポジトリでは HEAD を解決できない
     let head = repo.head().ok();
     if let Some(commit) = head.as_ref().and_then(|head| head.peel_to_commit().ok()) {
@@ -177,11 +179,14 @@ fn read_refs(repo: &Repository) -> Result<Refs, git2::Error> {
         // blob を指すタグなど、コミットに辿り着かない参照は飛ばす
         let Ok(commit) = reference.peel_to_commit() else { continue };
         let name = String::from_utf8_lossy(reference.shorthand_bytes()).into_owned();
-        if reference.is_branch() {
-            refs.branches.push(Branch {
+        // `origin/HEAD` は、既定のブランチを指しているだけなので除く
+        let is_alias = reference.is_remote() && reference.kind() == Some(ReferenceType::Symbolic);
+        if !reference.is_tag() && !is_alias {
+            branches.push(Branch {
                 name: name.clone(),
                 oid: commit.id(),
                 time: commit.time().seconds(),
+                remote: reference.is_remote(),
                 current: head.as_ref().is_some_and(|head| head.name_bytes() == reference.name_bytes()),
             });
         }
@@ -193,7 +198,8 @@ fn read_refs(repo: &Repository) -> Result<Refs, git2::Error> {
         refs.labels.entry(commit.id()).or_default().push(Label::new(name, kind));
     }
     refs.labels.values_mut().for_each(|labels| merge_remotes(labels, |name| remote_name(repo, name)));
-    refs.branches.sort_by(|a, b| b.time.cmp(&a.time).then_with(|| a.name.cmp(&b.name)));
+    branches.sort_by(|a, b| b.time.cmp(&a.time).then_with(|| a.name.cmp(&b.name)));
+    refs.branches = branches.into();
     Ok(refs)
 }
 

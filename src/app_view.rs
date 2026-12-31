@@ -1,26 +1,34 @@
 //! ウィンドウ全体。左にリポジトリとブランチ、右に選択中のリポジトリの履歴を置く。
 
 use std::{
+    collections::{HashMap, HashSet},
     ops::Range,
     path::{Path, PathBuf},
+    sync::Arc,
     time::Instant,
 };
 
 use gpui::{
-    ClickEvent, Context, Div, DragMoveEvent, Entity, SharedString, Stateful, Subscription, Window, div, prelude::*, px,
-    rgb, uniform_list,
+    ClickEvent, Context, DispatchPhase, Div, DragMoveEvent, Entity, ScrollEvent, SharedString, Stateful, Subscription,
+    Svg, UniformListScrollHandle, Window, canvas, div, prelude::*, px, rgb, svg, uniform_list,
 };
 
 use crate::{
     add_view::{AddEvent, AddView},
+    branch_tree::{self, Group, Kind, Row},
     fonts,
+    history::Branch,
     history_view::{BRANCH_COLOR, HistoryView, SettingsChanged},
     repo_list::RepoList,
+    scrollbar::Wheel,
     settings::Settings,
     workspace::{Workspaces, folder_name},
 };
 
 pub const SIDEBAR_WIDTH: f32 = 230.;
+const BRANCH_HEIGHT: f32 = 24.;
+/// フォルダの中を、右へずらす幅
+const BRANCH_INDENT: f32 = 12.;
 
 /// ドラッグしているリポジトリ。マウスに付いて動く見た目も兼ねる
 #[derive(Clone)]
@@ -59,6 +67,17 @@ pub struct AppView {
     adding: Option<(Entity<AddView>, Subscription)>,
     /// 開いている履歴は 1 つだけ。タブを増やしてもメモリが増えないように、切り替えたら捨てる
     history: Option<(Entity<HistoryView>, [Subscription; 2])>,
+    /// 一覧に出しているブランチ
+    branches: Arc<[Branch]>,
+    /// ブランチの一覧の行。`None` なら作り直す
+    branch_rows: Option<Vec<Row>>,
+    /// 上へ隠れたぶんの行数
+    branch_top: usize,
+    branch_wheel: Wheel,
+    /// 高さを知るためだけに使う。スクロールの位置は `branch_top` で決める
+    branch_list: UniformListScrollHandle,
+    /// リポジトリごとの、初めの状態から開け閉めを変えたフォルダ
+    toggled: HashMap<PathBuf, HashSet<Group>>,
     settings: Settings,
     /// 設定の保存先。`None` なら保存しない
     settings_file: Option<PathBuf>,
@@ -86,6 +105,12 @@ impl AppView {
             settings_file: config.map(|dir| dir.join("settings.txt")),
             adding: None,
             history: None,
+            branches: Arc::default(),
+            branch_rows: None,
+            branch_top: 0,
+            branch_wheel: Wheel::default(),
+            branch_list: UniformListScrollHandle::new(),
+            toggled: HashMap::new(),
             error: None,
             started,
             bench,
@@ -170,6 +195,8 @@ impl AppView {
     fn open_active(&mut self, cx: &mut Context<Self>) {
         // 新しい履歴を読み始める前に、前の履歴を手放す
         self.history = None;
+        self.branch_rows = None;
+        self.branch_top = 0;
         if let Some(path) = self.repos.active_path() {
             let (path, started, bench) = (path.to_owned(), self.started, self.bench.take());
             let history = cx.new(|cx| HistoryView::new(path, self.settings, started, bench, cx));
@@ -325,40 +352,92 @@ impl AppView {
             .when(last && gap == Some(index + 1), |this| this.child(line().bottom_0()))
     }
 
+    /// ブランチか、フォルダの開け閉めが変わっていたら、一覧を作り直す。
+    fn update_branches(&mut self, cx: &Context<Self>) {
+        let branches =
+            self.history.as_ref().map(|(history, _)| history.read(cx).branches().clone()).unwrap_or_default();
+        if self.branch_rows.is_none() || !Arc::ptr_eq(&branches, &self.branches) {
+            let toggled = self.repos.active_path().and_then(|path| self.toggled.get(path));
+            self.branch_rows = Some(branch_tree::rows(&branches, toggled.unwrap_or(&HashSet::new())));
+            self.branches = branches;
+        }
+    }
+
+    /// `top` は、開け閉めしたあとの `branch_top`
+    fn toggle_group(&mut self, group: &Group, top: usize, cx: &mut Context<Self>) {
+        let Some(path) = self.repos.active_path() else { return };
+        let toggled = self.toggled.entry(path.to_owned()).or_default();
+        if !toggled.remove(group) {
+            toggled.insert(group.clone());
+        }
+        self.branch_rows = None;
+        self.branch_top = top;
+        cx.notify();
+    }
+
     fn render_branches(&mut self, range: Range<usize>, _: &mut Window, cx: &mut Context<Self>) -> Vec<Stateful<Div>> {
-        let Some((history, _)) = &self.history else { return Vec::new() };
-        let (branches, active) = (history.read(cx).branches(), history.read(cx).branch());
+        let (Some((history, _)), Some(rows)) = (&self.history, &self.branch_rows) else { return Vec::new() };
+        // 行の上端が、いつも一覧の上端に揃うようにする。最後の行まで来たら、余った高さは下に空ける
+        let height = self.branch_list.0.borrow().base_handle.bounds().size.height;
+        let lines = (height / px(BRANCH_HEIGHT)) as usize;
+        self.branch_top = self.branch_top.min(rows.len().saturating_sub(lines));
+        let top = self.branch_top;
+        let visible = branch_tree::visible(rows, top, range.end);
+        let stacked = (0..visible.len()).take_while(|line| visible[*line] != top + line).count();
+        let selected = history.read(cx).branch();
+        let selected = selected.and_then(|name| self.branches.iter().find(|branch| branch.name == name));
+        let current = self.branches.iter().find(|branch| branch.current);
+        let yellow = rgb(BRANCH_COLOR);
         range
-            .filter_map(|index| Some((index, branches.get(index)?)))
-            .map(|(index, branch)| {
-                let (oid, name, history) = (branch.oid, branch.name.clone(), history.clone());
-                let active = active == Some(&*branch.name);
-                div()
-                    .id(index)
+            .filter_map(|line| Some((line, *visible.get(line)?)))
+            .map(|(line, index)| {
+                let row = &rows[index];
+                // 積み重なったフォルダを押しても、その行の位置は動かさない
+                let new_top = index - line;
+                let line = div()
+                    .id(line)
                     .flex()
                     .items_center()
                     .gap_1()
                     .w_full()
-                    .h(px(24.))
-                    .px_2()
+                    .h(px(BRANCH_HEIGHT))
+                    .pl(px(8. + BRANCH_INDENT * row.depth as f32))
+                    .pr_2()
+                    .when(line < stacked, |this| this.bg(rgb(0x23262c)))
+                    .when(line + 1 == stacked, |this| this.border_b_1().border_color(rgb(0x3a3e46)))
                     .hover(|this| this.bg(rgb(0x2a2d33)))
-                    .cursor_pointer()
-                    .when(active, |this| this.bg(rgb(0x2a2d33)).text_color(rgb(BRANCH_COLOR)))
-                    .on_click(move |_, _, cx| {
-                        history.update(cx, |history, cx| {
-                            if history.toggle_branch(&name, cx) {
-                                history.show_commit(oid, cx);
-                            }
-                        })
-                    })
-                    .child(
-                        div()
-                            .flex_none()
-                            .w(px(12.))
-                            .text_color(rgb(0x7bc77e))
-                            .when(branch.current, |this| this.child("●")),
-                    )
-                    .child(div().flex_1().min_w_0().truncate().child(branch.name.clone()))
+                    .cursor_pointer();
+                let label = div().flex_1().min_w_0().truncate().child(row.label.clone());
+                let dot = || div().flex_none().w(px(12.)).text_color(rgb(0x7bc77e));
+                match &row.kind {
+                    Kind::Group { group, count, open } => {
+                        // 閉じたフォルダに隠れているブランチがわかるようにする
+                        let hides = |branch: Option<&Branch>| !open && branch.is_some_and(|it| group.contains(it));
+                        let toggled = group.clone();
+                        line.when(hides(selected), |this| this.text_color(yellow))
+                            .on_click(cx.listener(move |this, _, _, cx| this.toggle_group(&toggled, new_top, cx)))
+                            .child(chevron(*open))
+                            .when(row.parent.is_none(), |this| this.child(group_icon(group)))
+                            .child(label)
+                            .when(hides(current), |this| this.child(dot().child("●")))
+                            .child(div().flex_none().text_xs().text_color(rgb(0xa0a4ab)).child(count.to_string()))
+                    }
+                    Kind::Branch(branch) => {
+                        let branch = &self.branches[*branch];
+                        let (oid, name, history) = (branch.oid, branch.name.clone(), history.clone());
+                        let active = selected.is_some_and(|it| it.name == branch.name && it.remote == branch.remote);
+                        line.when(active, |this| this.bg(rgb(0x2a2d33)).text_color(yellow))
+                            .on_click(move |_, _, cx| {
+                                history.update(cx, |history, cx| {
+                                    if history.toggle_branch(&name, cx) {
+                                        history.show_commit(oid, cx);
+                                    }
+                                })
+                            })
+                            .child(dot().when(branch.current, |this| this.child("●")))
+                            .child(label)
+                    }
+                }
             })
             .collect()
     }
@@ -369,7 +448,29 @@ impl AppView {
         };
         let repos: Vec<_> =
             self.repos.paths.iter().enumerate().map(|(index, path)| self.render_repo(index, path, cx)).collect();
-        let branch_count = self.history.as_ref().map_or(0, |(history, _)| history.read(cx).branches().len());
+        let count = self.branch_rows.as_ref().map_or(0, Vec::len);
+        let list = uniform_list("branches", count, cx.processor(Self::render_branches)).track_scroll(&self.branch_list);
+        let view = cx.entity();
+        let wheel_area = canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                window.on_mouse_event(move |event: &ScrollEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Capture && bounds.contains(&event.position) {
+                        cx.stop_propagation();
+                        view.update(cx, |this, cx| {
+                            this.branch_top = this.branch_wheel.scroll(this.branch_top, event.delta, BRANCH_HEIGHT);
+                            cx.notify();
+                        });
+                    }
+                });
+            },
+        );
+        let branches = div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .child(list.size_full())
+            .child(wheel_area.absolute().top_0().left_0().size_full());
         div()
             .flex()
             .flex_col()
@@ -414,12 +515,32 @@ impl AppView {
                     .children(repos),
             )
             .child(header("Branch").border_t_1().border_color(rgb(0x2f3239)))
-            .child(uniform_list("branches", branch_count, cx.processor(Self::render_branches)).flex_1().min_h_0())
+            .child(branches)
     }
+}
+
+fn chevron(open: bool) -> Svg {
+    let data = if open {
+        &include_bytes!("../assets/chevron-down.svg")[..]
+    } else {
+        &include_bytes!("../assets/chevron-right.svg")[..]
+    };
+    svg().flex_none().data(data).size(px(12.)).text_color(rgb(0xa0a4ab))
+}
+
+/// ローカルとリモートのアイコン。履歴の中の名前と、同じ絵と色の系統にする
+fn group_icon(group: &Group) -> Svg {
+    let (data, color) = if group.remote {
+        (&include_bytes!("../assets/remote.svg")[..], 0xb48ef0)
+    } else {
+        (&include_bytes!("../assets/local.svg")[..], 0x7bc77e)
+    };
+    svg().flex_none().data(data).size(px(14.)).text_color(rgb(color))
 }
 
 impl Render for AppView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.update_branches(cx);
         let content = match (&self.adding, &self.history) {
             (Some((adding, _)), _) => adding.clone().into_any_element(),
             (None, Some((history, _))) => history.clone().into_any_element(),

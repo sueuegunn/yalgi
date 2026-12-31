@@ -3,6 +3,7 @@ use std::{
     fmt::Write as _,
     ops::Range,
     path::PathBuf,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -26,7 +27,7 @@ use crate::{
     history::{self, Branch, Event, History, Label, LabelKind, Refs},
     lines::{self, Line, Lines},
     overview::Overview,
-    scrollbar,
+    scrollbar::{self, Wheel},
     settings::{Settings, ViewMode},
 };
 
@@ -122,8 +123,7 @@ pub struct HistoryView {
     bar_drag: Option<BarDrag>,
     /// マウスが、一覧の見えている範囲の何行目にあるか
     mouse_line: Option<usize>,
-    /// まだ 1 行に満たない、スクロールの端数
-    scroll_rest: f32,
+    wheel: Wheel,
     focus: FocusHandle,
     started: Instant,
     bench: Option<Bench>,
@@ -188,7 +188,7 @@ impl HistoryView {
             graph_content: 0.,
             bar_drag: None,
             mouse_line: None,
-            scroll_rest: 0.,
+            wheel: Wheel::default(),
             focus: cx.focus_handle(),
             started,
             bench: bench.map(|output| Bench {
@@ -231,7 +231,7 @@ impl HistoryView {
         cx.notify();
     }
 
-    pub fn branches(&self) -> &[Branch] {
+    pub fn branches(&self) -> &Arc<[Branch]> {
         &self.history.refs.branches
     }
 
@@ -413,18 +413,8 @@ impl HistoryView {
             self.graph_scroll = (self.graph_scroll - x).clamp(0., end);
             return cx.notify();
         }
-        let lines = match delta {
-            ScrollDelta::Lines(delta) => delta.y,
-            ScrollDelta::Pixels(delta) => delta.y / px(ROW_HEIGHT),
-        };
-        // 向きを変えたら、前の向きの端数は捨てる
-        if self.scroll_rest * lines < 0. {
-            self.scroll_rest = 0.;
-        }
-        self.scroll_rest += lines;
-        let whole = self.scroll_rest.trunc();
-        self.scroll_rest -= whole;
-        self.set_top_line(self.top_line().saturating_add_signed(-whole as isize));
+        let line = self.wheel.scroll(self.top_line(), delta, ROW_HEIGHT);
+        self.set_top_line(line);
         // 待っている間に自分でスクロールしたら、あとから勝手に動かさない
         self.jump = None;
         cx.notify();
