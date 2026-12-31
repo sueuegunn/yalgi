@@ -10,20 +10,19 @@ use std::{
 use futures::{StreamExt as _, channel::mpsc};
 use git2::{Oid, Repository};
 use gpui::{
-    Along, AnyElement, App, Axis, Bounds, Context, DispatchPhase, Div, EventEmitter, FocusHandle, KeyDownEvent,
-    MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollDelta, ScrollEvent,
-    SharedString, UniformListScrollHandle, Window, canvas, div, fill, point, prelude::*, px, rgb, rgba, size, svg,
-    uniform_list,
+    Along, AnyElement, App, Axis, Bounds, Context, DispatchPhase, Div, DragMoveEvent, EventEmitter, FocusHandle,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
+    ScrollDelta, ScrollEvent, SharedString, UniformListScrollHandle, Window, anchored, canvas, deferred, div, fill,
+    point, prelude::*, px, rgb, rgba, size, svg, uniform_list,
 };
 
 use crate::{
     app_view::SIDEBAR_WIDTH,
+    columns::{self, Column, Columns, Layout},
     date::Date,
     fonts,
     graph::{self, Highlight, RowGraph},
-    graph_paint::{
-        BACKGROUND, DIM_OPACITY, GRAPH_WIDTH, LANE_WIDTH, lane_center, lane_color, paint_graph, paint_lines,
-    },
+    graph_paint::{BACKGROUND, DIM_OPACITY, LANE_WIDTH, lane_center, lane_color, paint_graph, paint_lines},
     history::{self, Branch, Event, History, Label, LabelKind, Refs},
     lines::{self, Line, Lines},
     overview::Overview,
@@ -41,11 +40,10 @@ const ICON_SIZE: f32 = 12.;
 const ICON_GAP: f32 = 3.;
 /// 行の左右の余白と、グラフと文字の間隔
 const ROW_PADDING: f32 = 8.;
-const ROW_GAP: f32 = 8.;
+const ROW_GAP: f32 = columns::GAP;
 /// 切り替えなどを置く、いちばん下の帯の高さ
 const FOOTER_HEIGHT: f32 = 34.;
-const AUTHOR_WIDTH: f32 = 160.;
-const DATE_WIDTH: f32 = 136.;
+const HASH_CHARS: usize = 8;
 /// 幹として扱うブランチ
 const TRUNK_NAMES: [&str; 5] = ["main", "master", "origin/HEAD", "origin/main", "origin/master"];
 /// 選択中のブランチ名の色
@@ -56,6 +54,53 @@ const INFO_CACHE_LIMIT: usize = 1000;
 struct RowText {
     summary: SharedString,
     author: SharedString,
+    email: SharedString,
+    committer: SharedString,
+    /// 読めなかったコミットでは `None`
+    author_date: Option<Date>,
+}
+
+/// 列の境目をつかんでいる状態
+struct Resize {
+    /// 幅を変える列。`None` ならグラフ
+    column: Option<Column>,
+    /// 右へ動かすと広がるなら 1、狭まるなら -1
+    direction: f32,
+    /// つかんだときの、マウスの横の位置と列の幅
+    from: Pixels,
+    width: f32,
+    /// ほかの列を押し出さずに広げられる幅
+    max: f32,
+    /// つかむ前の設定。幅が足りずに隠れていた列が、動かしている途中で現れないように、離すまで外しておく
+    before: Columns,
+}
+
+/// ドラッグしている列の見出し。マウスに付いて動く見た目も兼ねる
+#[derive(Clone)]
+struct DraggedColumn {
+    index: usize,
+    column: Column,
+    /// つかんだところの、見出しの左端からの距離
+    grabbed: Pixels,
+}
+
+impl Render for DraggedColumn {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        // ウィンドウの中身とは別に描かれるので、文字の設定を引き継がない
+        // 広い列のどこをつかんでも、マウスのそばに出す
+        div().pl((self.grabbed - px(12.)).max(px(0.))).child(
+            div()
+                .font(fonts::ui())
+                .text_xs()
+                .text_color(rgb(0xe3e5e8))
+                .px_2()
+                .py_1()
+                .rounded_sm()
+                .bg(rgb(0x3a3e46))
+                .opacity(0.85)
+                .child(self.column.label()),
+        )
+    }
 }
 
 /// 飛び先。まだ読み込んでいない場所なら、届くまで待つ。
@@ -104,6 +149,13 @@ pub struct HistoryView {
     lines: Lines,
     /// 名前を並べられる幅。まだ描いていなければ 0
     names_width: f32,
+    /// いまのウィンドウの幅で出せる列
+    layout: Layout,
+    resize: Option<Resize>,
+    /// ドラッグ中の列を離したら入る、すき間の番号。離しても並びが変わらないなら `None`
+    drop_gap: Option<usize>,
+    /// 出す列を選ぶメニューの位置。閉じていれば `None`
+    menu: Option<Point<Pixels>>,
     /// 名前の付いたコミットごとに、名前を並べる各行がどこで終わるか
     name_ends: HashMap<Oid, Vec<usize>>,
     char_widths: HashMap<char, f32>,
@@ -175,6 +227,10 @@ impl HistoryView {
             overview: Overview::default(),
             lines: Lines::default(),
             names_width: 0.,
+            layout: Layout::default(),
+            resize: None,
+            drop_gap: None,
+            menu: None,
             name_ends: HashMap::new(),
             char_widths: HashMap::new(),
             state: LoadState::Loading,
@@ -333,13 +389,20 @@ impl HistoryView {
         labels.iter().map(|(oid, names)| (*oid, lines::wrap(names.iter().map(&mut measure), NAME_GAP, max))).collect()
     }
 
-    /// ウィンドウの幅が変わったら、名前を並べ直す。
-    fn fit_names(&mut self, window: &Window, cx: &App) {
+    /// ウィンドウの幅や出す列が変わったら、列の幅を決め直し、名前を並べ直す。
+    fn fit_columns(&mut self, window: &Window, cx: &App) {
         let list_width = f32::from(window.viewport_size().width) - SIDEBAR_WIDTH;
-        // 上端に固定する年月日と重ならないように、日時の列の手前で折り返す
-        let row = list_width - GRAPH_WIDTH - DATE_WIDTH - ROW_PADDING * 2. - ROW_GAP * 2.;
-        // コミットメッセージと並べるときは、メッセージの列の半分まで使う
-        let width = if self.settings.names_row { row } else { (row - AUTHOR_WIDTH - ROW_GAP) / 2. };
+        let row = list_width - ROW_PADDING * 2.;
+        self.layout = self.settings.columns.fit(row);
+        let message = self.layout.start(Column::Message).unwrap_or_default();
+        let width = if self.settings.names_row {
+            // 上端に固定する年月日と重ならないように、日時の列の手前で折り返す
+            let date = self.layout.start(Column::Date).filter(|date| *date > message);
+            date.map_or(row, |date| date - ROW_GAP) - message
+        } else {
+            // コミットメッセージと並べるときは、メッセージの列の半分まで使う
+            self.layout.width(Column::Message).unwrap_or_default() / 2.
+        };
         let width = width.max(1.);
         if self.names_width == width {
             return;
@@ -409,7 +472,7 @@ impl HistoryView {
         };
         if x.abs() > y.abs() {
             // いまの位置より右に枝がなくても、勝手に戻さない
-            let end = (self.graph_content - GRAPH_WIDTH).max(self.graph_scroll);
+            let end = (self.graph_content - self.layout.graph).max(self.graph_scroll);
             self.graph_scroll = (self.graph_scroll - x).clamp(0., end);
             return cx.notify();
         }
@@ -436,7 +499,8 @@ impl HistoryView {
     fn render_bar(&self, axis: Axis, cx: &mut Context<Self>) -> Option<Div> {
         let (shown, total, position) = match axis {
             Axis::Horizontal => {
-                (GRAPH_WIDTH, self.graph_content.max(self.graph_scroll + GRAPH_WIDTH), self.graph_scroll)
+                let shown = self.layout.graph;
+                (shown, self.graph_content.max(self.graph_scroll + shown), self.graph_scroll)
             }
             Axis::Vertical => (self.visible_lines as f32, self.lines.len() as f32, self.top_line() as f32),
         };
@@ -471,6 +535,7 @@ impl HistoryView {
                     if phase != DispatchPhase::Capture
                         || event.button != MouseButton::Left
                         || !bounds.contains(&event.position)
+                        || pressed.read(cx).menu.is_some()
                     {
                         return;
                     }
@@ -513,7 +578,7 @@ impl HistoryView {
         );
         let place = div().absolute().top_0().child(bar.size_full());
         Some(match axis {
-            Axis::Horizontal => place.left(px(ROW_PADDING)).w(px(GRAPH_WIDTH)).h(px(8.)),
+            Axis::Horizontal => place.left(px(ROW_PADDING)).w(px(self.layout.graph)).h(px(8.)),
             Axis::Vertical => place.right_0().h_full().w(px(ROW_PADDING)),
         })
     }
@@ -586,17 +651,7 @@ impl HistoryView {
                 let names_row = !this.settings.names_row;
                 this.set_settings(Settings { names_row, ..this.settings }, cx)
             }))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .size(px(14.))
-                    .rounded_sm()
-                    .border_1()
-                    .border_color(rgb(0x5a5f69))
-                    .when(checked, |this| this.bg(rgb(0x2f6f9f)).text_color(rgb(0xffffff)).child("✓")),
-            )
+            .child(render_checkbox(checked))
             .child("Branches below")
     }
 
@@ -641,6 +696,181 @@ impl HistoryView {
                     .into_any_element()
             })
             .collect()
+    }
+
+    fn start_resize(&mut self, index: usize, from: Pixels, cx: &mut Context<Self>) {
+        let (column, direction) = self.layout.resized_by(index);
+        let width = column.map_or(Some(self.layout.graph), |column| self.layout.width(column)).unwrap_or_default();
+        let before = self.settings.columns;
+        self.settings.columns = before.freeze(&self.layout);
+        self.resize = Some(Resize { column, direction, from, width, max: width + self.layout.spare(), before });
+        cx.notify();
+    }
+
+    fn resize_column(&mut self, to: Pixels, cx: &mut Context<Self>) {
+        let Some(resize) = &self.resize else { return };
+        let width = resize.width + f32::from(to - resize.from) * resize.direction;
+        self.settings.columns.set_width(resize.column, width.min(resize.max));
+        cx.notify();
+    }
+
+    fn finish_resize(&mut self, cx: &mut Context<Self>) {
+        let Some(resize) = self.resize.take() else { return };
+        self.settings.columns = self.settings.columns.show_same(&resize.before);
+        cx.emit(SettingsChanged(self.settings));
+        cx.notify();
+    }
+
+    fn drop_column(&mut self, dragged: &DraggedColumn, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(gap) = self.drop_gap.take() {
+            let next = self.layout.columns.get(gap).map(|(column, _)| *column);
+            let columns = self.settings.columns.move_before(dragged.column, next);
+            self.set_settings(Settings { columns, ..self.settings }, cx);
+        }
+        cx.notify();
+    }
+
+    /// 列の見出し。ドラッグで並べ替え、境目のドラッグで幅を変える。
+    fn render_header(&self, cx: &mut Context<Self>) -> Div {
+        let gap = self.drop_gap.filter(|_| cx.has_active_drag());
+        let count = self.layout.columns.len();
+        let columns: Vec<_> = self
+            .layout
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(index, (column, width))| {
+                // 列の境目は、列どうしの間隔の真ん中に引く
+                let line = || div().absolute().top_0().h_full();
+                let left = px(-ROW_GAP / 2.);
+                let mark = || line().w(px(2.)).bg(rgb(0x4f9cf9));
+                let handle = line()
+                    .left(left - px(4.))
+                    .w(px(9.))
+                    .cursor_col_resize()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                            // 見出しのドラッグを始めない
+                            cx.stop_propagation();
+                            this.start_resize(index, event.position.x, cx);
+                        }),
+                    )
+                    .child(line().left(px(4.)).w(px(1.)).bg(rgb(0x3a3e46)));
+                let dragged = DraggedColumn { index, column: *column, grabbed: px(0.) };
+                div()
+                    .id(column.label())
+                    .relative()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .h_full()
+                    .w(px(*width))
+                    .on_drag(dragged, |dragged, grabbed, _, cx| {
+                        cx.new(|_| DraggedColumn { grabbed: grabbed.x, ..dragged.clone() })
+                    })
+                    .on_drag_move(cx.listener(move |this, event: &DragMoveEvent<DraggedColumn>, _, cx| {
+                        // 列どうしの間隔の上でも、どちらかの列にあるとみなす
+                        if event.bounds.dilate(px(ROW_GAP / 2.)).contains(&event.event.position) {
+                            // 隣の列に入ったら、そこで入れ替わるように、列の向こう側に入れる
+                            let from = event.drag(cx).index;
+                            this.drop_gap = (index != from).then_some(index + usize::from(index > from));
+                            cx.notify();
+                        }
+                    }))
+                    .child(div().flex_1().min_w_0().truncate().child(column.label()))
+                    .child(handle)
+                    .when(gap == Some(index), |this| this.child(mark().left(left)))
+                    .when(index + 1 == count && gap == Some(count), |this| this.child(mark().right(left)))
+            })
+            .collect();
+        div()
+            .flex()
+            .flex_none()
+            .w_full()
+            .h(px(ROW_HEIGHT))
+            .px(px(ROW_PADDING))
+            .gap(px(ROW_GAP))
+            .bg(rgb(0x17191d))
+            .border_b_1()
+            .border_color(rgb(0x3a3e46))
+            .text_xs()
+            .text_color(rgb(0xa0a4ab))
+            // 列より先に呼ばれる。列の上なら、このあと列が決め直す
+            .on_drag_move(cx.listener(|this, _: &DragMoveEvent<DraggedColumn>, _, cx| {
+                this.drop_gap = None;
+                cx.notify();
+            }))
+            .on_drop(cx.listener(Self::drop_column))
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .w(px(self.layout.graph))
+                    .child(div().truncate().child("Graph tree")),
+            )
+            .children(columns)
+    }
+
+    /// 見出しを右クリックしたところに出す、列を選ぶメニュー。続けて選べるように、選んでも閉じない。
+    fn render_menu(&self, position: Point<Pixels>, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let gray = rgb(0xa0a4ab);
+        let items = Column::ALL.into_iter().filter(|it| *it != Column::Message).map(|column| {
+            let checked = self.settings.columns.contains(column);
+            let hidden = checked && self.layout.width(column).is_none();
+            div()
+                .id(column.label())
+                .flex()
+                .items_center()
+                .gap_2()
+                .h(px(26.))
+                .px_2()
+                .rounded_sm()
+                .cursor_pointer()
+                .hover(|this| this.bg(rgb(0x3a3e46)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let columns = this.settings.columns.toggle(column);
+                    this.set_settings(Settings { columns, ..this.settings }, cx)
+                }))
+                .child(render_checkbox(checked))
+                .child(div().flex_1().child(column.label()))
+                .when(hidden, |this| this.child(div().text_color(gray).child("no room")))
+        });
+        let menu = div()
+            .occlude()
+            .flex()
+            .flex_col()
+            .w(px(180.))
+            .p_1()
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(0x3a3e46))
+            .bg(rgb(0x23262c))
+            .shadow_md()
+            .text_xs()
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.menu = None;
+                cx.notify();
+            }))
+            .children(items)
+            .child(div().my_1().h(px(1.)).bg(rgb(0x3a3e46)))
+            .child(
+                div()
+                    .id("reset-columns")
+                    .flex()
+                    .items_center()
+                    .h(px(26.))
+                    .px_2()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .hover(|this| this.bg(rgb(0x3a3e46)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.set_settings(Settings { columns: Columns::default(), ..this.settings }, cx)
+                    }))
+                    .child("Reset columns"),
+            );
+        deferred(anchored().position(position).snap_to_window().child(menu))
     }
 
     fn render_modes(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -716,7 +946,10 @@ impl HistoryView {
             "home" => self.jump_to_newest(cx),
             "end" => self.jump_to(Jump::Oldest, cx),
             "escape" => {
-                self.branch = None;
+                // メニューを開いていれば、メニューだけを閉じる
+                if self.menu.take().is_none() {
+                    self.branch = None;
+                }
                 cx.notify();
             }
             _ => {}
@@ -762,8 +995,20 @@ impl HistoryView {
         }
         let info = self.repo.as_ref().and_then(|repo| history::commit_info(repo, oid).ok());
         let text = match info {
-            Some(info) => RowText { summary: info.summary.into(), author: info.author.into() },
-            None => RowText { summary: "(unreadable commit)".into(), author: "".into() },
+            Some(info) => RowText {
+                summary: info.summary.into(),
+                author: info.author.into(),
+                email: info.email.into(),
+                committer: info.committer.into(),
+                author_date: Some(Date::new(info.author_time)),
+            },
+            None => RowText {
+                summary: "(unreadable commit)".into(),
+                author: "".into(),
+                email: "".into(),
+                committer: "".into(),
+                author_date: None,
+            },
         };
         if self.texts.len() >= INFO_CACHE_LIMIT {
             self.texts.clear();
@@ -786,11 +1031,17 @@ impl HistoryView {
         let first = self.lines.at(range.start).row();
         // いちばん上の行には、コミットの行でなくても年月日を全部出す
         let top = range.start;
+        let date_start = self.layout.start(Column::Date);
+        let date_width = self.layout.width(Column::Date).unwrap_or_default();
+        let message_start = self.layout.start(Column::Message).unwrap_or_default();
+        let graph_width = self.layout.graph;
         let pinned = match self.lines.at(top) {
+            _ if date_start.is_none() => None,
             Line::Commit(row) if !self.is_gap(row) => None,
             line => (0..=line.row()).rev().find(|row| !self.is_gap(*row)).map(|row| Date::new(self.shown().time(row))),
         };
         let mut date_above = pinned.clone();
+        let mut author_date_above = None;
         let pin = |index: usize, line: AnyElement| match &pinned {
             Some(date) if index == top => div()
                 .relative()
@@ -801,10 +1052,11 @@ impl HistoryView {
                     render_day(date, [true; 3])
                         .absolute()
                         .top_0()
-                        .right(px(ROW_PADDING))
+                        .left(px(ROW_PADDING + date_start.unwrap_or_default()))
                         .h_full()
                         .items_center()
-                        .w(px(DATE_WIDTH))
+                        .w(px(date_width))
+                        .overflow_hidden()
                         .text_color(gray),
                 )
                 .into_any_element(),
@@ -846,14 +1098,14 @@ impl HistoryView {
                         cx.notify();
                     }));
                 if let (Some(count), None) = (gap, names) {
-                    return pin(index, base.child(render_gap(graph, count, scroll)).into_any_element());
+                    return pin(index, base.child(render_gap(graph, count, scroll, graph_width)).into_any_element());
                 }
                 if let Some((_, nth)) = names {
                     let ends = &self.name_ends[&oid];
                     let start = if nth == 0 { 0 } else { ends[nth - 1] };
                     let names = self.render_names(oid, start..ends[nth], cx);
                     let graph = match gap {
-                        Some(count) => render_gap(graph, count, scroll).into_any_element(),
+                        Some(count) => render_gap(graph, count, scroll, graph_width).into_any_element(),
                         None => {
                             let lanes = graph.below();
                             canvas(
@@ -863,14 +1115,24 @@ impl HistoryView {
                                 },
                             )
                             .flex_none()
-                            .w(px(GRAPH_WIDTH))
+                            .w(px(graph_width))
                             .h_full()
                             .into_any_element()
                         }
                     };
                     let names = base
                         .child(graph)
-                        .child(div().flex().flex_1().min_w_0().gap(px(NAME_GAP)).opacity(opacity).children(names))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_1()
+                                .min_w_0()
+                                // メッセージの左に列があれば、そのぶん空ける
+                                .ml(px(message_start - graph_width - ROW_GAP))
+                                .gap(px(NAME_GAP))
+                                .opacity(opacity)
+                                .children(names),
+                        )
                         .into_any_element();
                     return pin(index, names);
                 }
@@ -881,8 +1143,46 @@ impl HistoryView {
                 let names = if shown > 0 { self.render_names(oid, 0..shown, cx) } else { Vec::new() };
                 let text = self.text(oid);
                 let date = Date::new(self.shown().time(row));
-                let shown_parts = date.shown_parts(date_above.as_ref());
-                date_above = Some(date.clone());
+                let mut message = Some(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(NAME_GAP))
+                        .children(names)
+                        .when(hidden > 0, |this| {
+                            this.child(
+                                div().flex_none().text_size(px(NAME_SIZE)).text_color(gray).child(format!("+{hidden}")),
+                            )
+                        })
+                        .child(div().flex_1().min_w_0().truncate().child(text.summary)),
+                );
+                let columns: Vec<_> = self
+                    .layout
+                    .columns
+                    .iter()
+                    .map(|(column, width)| {
+                        let cell = match column {
+                            Column::Message => message.take().unwrap_or_else(div),
+                            Column::Hash => {
+                                let hash = oid.to_string()[..HASH_CHARS].to_owned();
+                                div().font_family(fonts::MONOSPACE).child(hash)
+                            }
+                            Column::Author => div().truncate().child(text.author.clone()),
+                            Column::Email => div().truncate().child(text.email.clone()),
+                            Column::Committer => div().truncate().child(text.committer.clone()),
+                            Column::AuthorDate => {
+                                let date = text.author_date.as_ref();
+                                date.map_or_else(div, |date| render_date(date, &mut author_date_above))
+                            }
+                            Column::Date => render_date(&date, &mut date_above),
+                        };
+                        cell.flex_none()
+                            .w(px(*width))
+                            .overflow_hidden()
+                            .opacity(opacity)
+                            .when(*column != Column::Message, |this| this.text_color(gray))
+                    })
+                    .collect();
                 // 枠線にすると、グラフの縦の線がそこで切れる。先に描いて、グラフを上に重ねる
                 let separator = div().absolute().top_0().left_0().w_full().h(px(1. / scale)).bg(rgb(0x191b1f));
                 base.relative()
@@ -893,46 +1193,10 @@ impl HistoryView {
                             move |bounds, _, window, _| paint_graph(&graph, false, scroll, bounds, window),
                         )
                         .flex_none()
-                        .w(px(GRAPH_WIDTH))
+                        .w(px(graph_width))
                         .h_full(),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_1()
-                            .min_w_0()
-                            .items_center()
-                            .gap(px(NAME_GAP))
-                            .opacity(opacity)
-                            .children(names)
-                            .when(hidden > 0, |this| {
-                                this.child(
-                                    div()
-                                        .flex_none()
-                                        .text_size(px(NAME_SIZE))
-                                        .text_color(gray)
-                                        .child(format!("+{hidden}")),
-                                )
-                            })
-                            .child(div().flex_1().min_w_0().truncate().child(text.summary)),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .w(px(AUTHOR_WIDTH))
-                            .truncate()
-                            .opacity(opacity)
-                            .text_color(gray)
-                            .child(text.author),
-                    )
-                    .child(
-                        render_day(&date, shown_parts)
-                            .flex_none()
-                            .w(px(DATE_WIDTH))
-                            .opacity(opacity)
-                            .text_color(gray)
-                            .child(div().ml_2().child(date.time)),
-                    )
+                    .children(columns)
                     .into_any_element()
             })
             .chain(blank)
@@ -997,27 +1261,53 @@ fn icons(label: &Label) -> impl Iterator<Item = &'static [u8]> + use<> {
     local.into_iter().chain(remote.then_some(&include_bytes!("../assets/remote.svg")[..]))
 }
 
-/// 列の見出し。列の幅と間隔は、コミットの行と揃える。
-fn render_header() -> impl IntoElement {
-    // 列の境目は、列どうしの間隔の真ん中に引く
-    let divider = || div().absolute().left(px(-ROW_GAP / 2.)).top_0().h_full().w(px(1.)).bg(rgb(0x3a3e46));
-    let column = |label: &'static str| div().relative().flex().items_center().h_full().child(label);
+/// 列の境目をつかんでいる間、履歴の全体に重ねる。どこへ動かしても、カーソルの形を変えずに動きを受け取る。
+fn render_resize_area(cx: &mut Context<HistoryView>) -> impl IntoElement + use<> {
+    let view = cx.entity();
+    let events = canvas(
+        |_, _, _| (),
+        move |_, _, window, _| {
+            let moved = view.clone();
+            window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                if phase == DispatchPhase::Capture {
+                    moved.update(cx, |this, cx| {
+                        if event.pressed_button == Some(MouseButton::Left) {
+                            this.resize_column(event.position.x, cx);
+                        } else {
+                            // ウィンドウの外で離した
+                            this.finish_resize(cx);
+                        }
+                    });
+                }
+            });
+            window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
+                if phase == DispatchPhase::Capture {
+                    view.update(cx, |this, cx| this.finish_resize(cx));
+                }
+            });
+        },
+    );
+    deferred(div().absolute().top_0().left_0().size_full().occlude().cursor_col_resize().child(events))
+}
+
+/// 日時。すぐ上に出した `above` と同じ年月日は省き、`above` をこの日時に置き換える。
+fn render_date(date: &Date, above: &mut Option<Date>) -> Div {
+    let shown_parts = date.shown_parts(above.as_ref());
+    *above = Some(date.clone());
+    render_day(date, shown_parts).child(div().ml_2().child(date.time.clone()))
+}
+
+fn render_checkbox(checked: bool) -> Div {
     div()
         .flex()
         .flex_none()
-        .w_full()
-        .h(px(ROW_HEIGHT))
-        .px(px(ROW_PADDING))
-        .gap(px(ROW_GAP))
-        .bg(rgb(0x17191d))
-        .border_b_1()
-        .border_color(rgb(0x3a3e46))
-        .text_xs()
-        .text_color(rgb(0xa0a4ab))
-        .child(column("Graph tree").flex_none().w(px(GRAPH_WIDTH)))
-        .child(column("Commit message").flex_1().min_w_0().child(divider()))
-        .child(column("User ID").flex_none().w(px(AUTHOR_WIDTH)).child(divider()))
-        .child(column("Date").flex_none().w(px(DATE_WIDTH)).child(divider()))
+        .items_center()
+        .justify_center()
+        .size(px(14.))
+        .rounded_sm()
+        .border_1()
+        .border_color(rgb(0x5a5f69))
+        .when(checked, |this| this.bg(rgb(0x2f6f9f)).text_color(rgb(0xffffff)).child("✓"))
 }
 
 /// 年月日。省く位も幅は残し、縦に揃える。
@@ -1030,9 +1320,9 @@ fn render_day(date: &Date, shown_parts: [bool; 3]) -> Div {
 }
 
 /// 省いたコミットをまとめた行のグラフ。縦の 3 点と、その横に数だけを出す。枝が見えないところにあれば、数も出さない。
-fn render_gap(graph: RowGraph, count: u32, scroll: f32) -> impl IntoElement {
+fn render_gap(graph: RowGraph, count: u32, scroll: f32, width: f32) -> impl IntoElement {
     let color = lane_color(graph.node, graph.dim_node);
-    let center = lane_center(graph.node, scroll);
+    let center = lane_center(graph.node, scroll, width);
     let label = count.to_string();
     let label_width = 8. * label.len() as f32 + 6.;
     div()
@@ -1040,7 +1330,7 @@ fn render_gap(graph: RowGraph, count: u32, scroll: f32) -> impl IntoElement {
         .flex()
         .flex_none()
         .items_center()
-        .w(px(GRAPH_WIDTH))
+        .w(px(width))
         .h_full()
         .child(
             canvas(|_, _, _| (), move |bounds, _, window, _| paint_graph(&graph, true, scroll, bounds, window))
@@ -1053,8 +1343,8 @@ fn render_gap(graph: RowGraph, count: u32, scroll: f32) -> impl IntoElement {
                 .absolute()
                 .map(|this| {
                     // 右に置くと名前に重なるなら、線の左に置く
-                    if center + 3. + label_width > GRAPH_WIDTH + ROW_GAP {
-                        this.right(px(GRAPH_WIDTH - center + 3.))
+                    if center + 3. + label_width > width + ROW_GAP {
+                        this.right(px(width - center + 3.))
                     } else {
                         this.left(px(center + 3.))
                     }
@@ -1072,7 +1362,7 @@ fn render_gap(graph: RowGraph, count: u32, scroll: f32) -> impl IntoElement {
 
 impl Render for HistoryView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.fit_names(window, cx);
+        self.fit_columns(window, cx);
         self.bench_step(window);
         self.visible_lines =
             ((f32::from(window.viewport_size().height) - ROW_HEIGHT - FOOTER_HEIGHT) / ROW_HEIGHT) as usize;
@@ -1092,7 +1382,12 @@ impl Render for HistoryView {
                 window.on_mouse_event(move |event: &ScrollEvent, phase, _, cx| {
                     if phase == DispatchPhase::Capture && bounds.contains(&event.position) {
                         cx.stop_propagation();
-                        scrolled.update(cx, |this, cx| this.on_scroll(event.delta, cx));
+                        scrolled.update(cx, |this, cx| {
+                            // メニューの下にある一覧を動かさない
+                            if this.menu.is_none() {
+                                this.on_scroll(event.delta, cx);
+                            }
+                        });
                     }
                 });
                 window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
@@ -1101,7 +1396,8 @@ impl Render for HistoryView {
                             .contains(&event.position)
                             .then(|| ((event.position.y - bounds.top()) / px(ROW_HEIGHT)) as usize);
                         moved.update(cx, |this, cx| {
-                            let line = line.filter(|_| this.bar_drag.is_none());
+                            let line = line
+                                .filter(|_| this.bar_drag.is_none() && this.menu.is_none() && this.resize.is_none());
                             this.set_mouse_line(line, cx)
                         });
                     }
@@ -1114,6 +1410,7 @@ impl Render for HistoryView {
             },
         );
         div()
+            .relative()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key))
             .flex()
@@ -1122,7 +1419,15 @@ impl Render for HistoryView {
             .bg(rgb(BACKGROUND))
             .text_color(rgb(0xe3e5e8))
             .text_sm()
-            .child(render_header())
+            .child(self.render_header(cx).on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                    this.menu = Some(event.position);
+                    cx.notify();
+                }),
+            ))
+            .children(self.resize.as_ref().map(|_| render_resize_area(cx)))
+            .children(self.menu.map(|position| self.render_menu(position, cx)))
             .child(
                 div()
                     .relative()

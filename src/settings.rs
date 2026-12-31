@@ -2,7 +2,7 @@
 
 use std::{io, path::Path};
 
-use crate::storage;
+use crate::{columns::Columns, storage};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ViewMode {
@@ -18,11 +18,12 @@ pub struct Settings {
     pub view: ViewMode,
     /// ブランチ名やタグ名を、コミットメッセージとは別の行に並べるか
     pub names_row: bool,
+    pub columns: Columns,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { view: ViewMode::default(), names_row: true }
+        Self { view: ViewMode::default(), names_row: true, columns: Columns::default() }
     }
 }
 
@@ -42,7 +43,7 @@ impl Settings {
             ViewMode::Overview => "overview",
         };
         let names_row = if self.names_row { "on" } else { "off" };
-        format!("view={view}\nnames_row={names_row}\n")
+        format!("view={view}\nnames_row={names_row}\ncolumns={}\n", self.columns.format())
     }
 
     fn parse(text: &str) -> Self {
@@ -51,7 +52,11 @@ impl Settings {
             match line {
                 "view=overview" => settings.view = ViewMode::Overview,
                 "names_row=off" => settings.names_row = false,
-                _ => {}
+                _ => {
+                    if let Some(columns) = line.strip_prefix("columns=") {
+                        settings.columns = Columns::parse(columns);
+                    }
+                }
             }
         }
         settings
@@ -61,11 +66,16 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::columns::Column;
 
     #[test]
     fn survives_saving() {
-        for (view, names_row) in [(ViewMode::Full, true), (ViewMode::Overview, false)] {
-            let settings = Settings { view, names_row };
+        let all_hidden = Columns::parse("");
+        for (view, names_row, columns) in [
+            (ViewMode::Full, true, Columns::default().toggle(Column::Hash).move_before(Column::Hash, None)),
+            (ViewMode::Overview, false, all_hidden),
+        ] {
+            let settings = Settings { view, names_row, columns };
             assert_eq!(Settings::parse(&settings.format()), settings);
         }
         assert_eq!(Settings::parse("unknown=1\nview=other\nnames_row=other\n"), Settings::default());

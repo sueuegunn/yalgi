@@ -3,6 +3,7 @@
 mod add_view;
 mod app_view;
 mod branch_tree;
+mod columns;
 mod date;
 mod fonts;
 mod graph;

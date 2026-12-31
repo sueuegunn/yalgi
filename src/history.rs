@@ -106,14 +106,22 @@ impl History {
 pub struct CommitInfo {
     pub summary: String,
     pub author: String,
+    pub email: String,
+    pub committer: String,
+    pub author_time: i64,
 }
 
 pub fn commit_info(repo: &Repository, oid: Oid) -> Result<CommitInfo, git2::Error> {
     let commit = repo.find_commit(oid)?;
     let message = String::from_utf8_lossy(commit.message_bytes());
+    let (author, committer) = (commit.author(), commit.committer());
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
     Ok(CommitInfo {
         summary: message.trim_start().lines().next().unwrap_or_default().to_owned(),
-        author: String::from_utf8_lossy(commit.author().name_bytes()).into_owned(),
+        author: text(author.name_bytes()),
+        email: text(author.email_bytes()),
+        committer: text(committer.name_bytes()),
+        author_time: author.when().seconds(),
     })
 }
 
@@ -666,6 +674,8 @@ mod tests {
         repo.reference("refs/heads/work", merge.id(), true, "").unwrap();
         let info = commit_info(&repo, merge.id()).unwrap();
         assert_eq!((&*info.summary, &*info.author), ("日本語の件名", "山田"));
+        assert_eq!((&*info.email, &*info.committer), ("a@example.com", "山田"));
+        assert_eq!(info.author_time, merge.author().when().seconds());
 
         // shallow の境界より先は、手元にあっても出さない
         std::fs::write(repo.path().join("shallow"), format!("{}\n{}\n", left.id(), right.id())).unwrap();

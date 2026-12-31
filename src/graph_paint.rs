@@ -5,8 +5,6 @@ use gpui::{Bounds, ContentMask, Hsla, PathBuilder, Pixels, Window, fill, point, 
 use crate::graph::RowGraph;
 
 pub const LANE_WIDTH: f32 = 14.;
-/// グラフの見える幅。枝が多くて収まらないときは、左右にスクロールする
-pub const GRAPH_WIDTH: f32 = LANE_WIDTH * 14.;
 const LINE_WIDTH: f32 = 2.;
 /// 点が線から左右にはみ出す幅
 const DOT_MARGIN: f32 = 2.;
@@ -19,10 +17,10 @@ pub const BACKGROUND: u32 = 0x1e2025;
 pub const DIM_OPACITY: f32 = 0.4;
 const LANE_COLORS: [u32; 8] = [0x4f9cf9, 0xf2777a, 0x7bc77e, 0xf5b85a, 0xb48ef0, 0x4cc3c7, 0xf08fc0, 0xa3b04a];
 
-/// 右へ `scroll` だけスクロールしたグラフの、左端から列の中心までの距離。見えない列なら `None`。
-pub fn lane_center(lane: u16, scroll: f32) -> Option<f32> {
+/// 右へ `scroll` だけスクロールした、幅 `width` のグラフの、左端から列の中心までの距離。見えない列なら `None`。
+pub fn lane_center(lane: u16, scroll: f32, width: f32) -> Option<f32> {
     let center = LANE_WIDTH * (f32::from(lane) + 0.5) - scroll;
-    (0. ..GRAPH_WIDTH).contains(&center).then_some(center)
+    (0. ..width).contains(&center).then_some(center)
 }
 
 /// `dim` なら、背景に近づけて目立たなくした色。重なりが濃く見えないように、透かさずに混ぜる。
@@ -66,8 +64,8 @@ pub fn paint_lines(lanes: &[u16], dim: &[u16], scroll: f32, bounds: Bounds<Pixel
 
 fn paint_lines_of(lanes: &[u16], dim: &[u16], is_dim: bool, scroll: f32, bounds: Bounds<Pixels>, window: &mut Window) {
     let line = line_width(window);
-    let visible =
-        |lane: u16| (-LANE_WIDTH..GRAPH_WIDTH + LANE_WIDTH).contains(&(LANE_WIDTH * f32::from(lane) - scroll));
+    let width = f32::from(bounds.size.width);
+    let visible = |lane: u16| (-LANE_WIDTH..width + LANE_WIDTH).contains(&(LANE_WIDTH * f32::from(lane) - scroll));
     for &lane in lanes.iter().filter(|lane| visible(**lane) && dim.contains(lane) == is_dim) {
         let origin = point(lane_x(lane, scroll, bounds, window) - line / 2., bounds.top());
         window.paint_quad(fill(Bounds::new(origin, size(line, bounds.size.height)), lane_color(lane, is_dim)));
