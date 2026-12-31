@@ -84,8 +84,8 @@ pub fn row_count(chunks: &[Arc<Chunk>]) -> usize {
 /// 選んだブランチに関連するコミットだけを目立たせるための印。
 ///
 /// 最初の親をたどって続く一本道を「線」と呼ぶ。関連するのは次のもの。
-/// - 先頭から親をたどって着けるコミットすべて
 /// - 分岐元の線、マージで取り込んだ線、マージで取り込まれた先の線。分岐やマージより後も含む
+/// - 先頭から、分岐元の線に入らずに親をたどって着けるコミット。分岐元にマージされただけの枝は含まない
 pub struct Highlight {
     /// id ごとに、関連するか
     related: Vec<bool>,
@@ -154,14 +154,9 @@ impl Highlight {
             thread: vec![MISSING_PARENT; count],
             fork: vec![MISSING_PARENT; count],
         };
-        let mut ancestor = vec![false; count];
-        ancestor[tip as usize] = true;
         for (chunk, row) in commits() {
             let id = chunk.ids[row];
             threads.first_parents[id as usize] = chunk.parents(row).first().copied().unwrap_or(MISSING_PARENT);
-            if ancestor[id as usize] {
-                chunk.parents(row).iter().filter(|it| known(it)).for_each(|it| ancestor[*it as usize] = true);
-            }
         }
         commits()
             .filter(|(chunk, row)| trunks.contains(&chunk.oids[*row]))
@@ -176,6 +171,16 @@ impl Highlight {
             related[thread(id) as usize] = true;
             own[id as usize] = thread(id) == thread(tip);
             id = threads.first_parents[id as usize];
+        }
+        // ここまでで印の付いた線は、選んだ枝と、その分岐元だけ
+        let origin = |id: u32| known(&thread(id)) && thread(id) != thread(tip) && related[thread(id) as usize];
+        let mut ancestor = vec![false; count];
+        ancestor[tip as usize] = true;
+        for (chunk, row) in commits() {
+            if ancestor[chunk.ids[row] as usize] {
+                let parents = chunk.parents(row).iter().filter(|it| known(it) && !origin(**it));
+                parents.for_each(|it| ancestor[*it as usize] = true);
+            }
         }
         for (chunk, row) in commits() {
             let id = chunk.ids[row];
@@ -484,6 +489,17 @@ mod tests {
         // 0-3-4 が幹。2 は幹から分かれ、1 はその 2 から分かれて、幹の 3 を取り込み直した
         let graph = graph::<&[u32]>(&[&[3], &[2, 3], &[4], &[4], &[]]);
         assert_eq!(Highlight::new(&graph, oid(0), &[oid(0)]).related, [true, false, false, true, true]);
+    }
+
+    #[test]
+    fn branches_merged_into_the_origin_are_not_related() {
+        // 1-3-5-7 が幹。0 は 3 から分かれ、2 を取り込んだ。2 は 4 を取り込んでいる。
+        // 幹は、0 が分かれる前に 6 をマージした
+        let graph = graph::<&[u32]>(&[&[3, 2], &[3], &[5, 4], &[5, 6], &[5], &[7], &[7], &[]]);
+        let related = |tip| Highlight::new(&graph, oid(tip), &[oid(1)]).related;
+        assert_eq!(related(0), [true, true, true, true, true, true, false, true]);
+        // 幹を選んだときは、幹にマージされた枝も目立たせる
+        assert_eq!(related(1), [false, true, false, true, false, true, true, true]);
     }
 
     #[test]
