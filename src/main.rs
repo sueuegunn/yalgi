@@ -12,6 +12,7 @@ mod history;
 mod history_view;
 mod lines;
 mod overview;
+mod remote_tags;
 mod repo_list;
 mod scrollbar;
 mod settings;

@@ -32,6 +32,7 @@ pub struct Refs {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LabelKind {
+    /// ブランチを介さずにコミットを直接チェックアウトしているときの `HEAD`
     Head,
     Local,
     Remote,
@@ -44,11 +45,13 @@ pub struct Label {
     pub kind: LabelKind,
     /// ローカルブランチと同じコミットにあるので、1 つにまとめたリモートブランチの名前
     pub remote: Option<String>,
+    /// いまチェックアウトしているか
+    pub current: bool,
 }
 
 impl Label {
     fn new(name: String, kind: LabelKind) -> Self {
-        Self { name, kind, remote: None }
+        Self { name, kind, remote: None, current: false }
     }
 
     /// まとめたリモートブランチも含めて、`name` を指すか
@@ -177,8 +180,11 @@ fn read_refs(repo: &Repository) -> Result<Refs, git2::Error> {
     let mut branches = Vec::new();
     // コミットがまだないリポジトリでは HEAD を解決できない
     let head = repo.head().ok();
-    if let Some(commit) = head.as_ref().and_then(|head| head.peel_to_commit().ok()) {
-        refs.labels.entry(commit.id()).or_default().push(Label::new("HEAD".into(), LabelKind::Head));
+    // ブランチをチェックアウトしているなら、そのブランチの名前を目立たせるので `HEAD` は要らない
+    let detached = head.as_ref().filter(|head| !head.is_branch());
+    if let Some(commit) = detached.and_then(|head| head.peel_to_commit().ok()) {
+        let label = Label { current: true, ..Label::new("HEAD".into(), LabelKind::Head) };
+        refs.labels.entry(commit.id()).or_default().push(label);
     }
     for reference in repo.references()?.flatten() {
         if !(reference.is_branch() || reference.is_remote() || reference.is_tag()) {
@@ -187,6 +193,7 @@ fn read_refs(repo: &Repository) -> Result<Refs, git2::Error> {
         // blob を指すタグなど、コミットに辿り着かない参照は飛ばす
         let Ok(commit) = reference.peel_to_commit() else { continue };
         let name = String::from_utf8_lossy(reference.shorthand_bytes()).into_owned();
+        let current = head.as_ref().is_some_and(|head| head.name_bytes() == reference.name_bytes());
         // `origin/HEAD` は、既定のブランチを指しているだけなので除く
         let is_alias = reference.is_remote() && reference.kind() == Some(ReferenceType::Symbolic);
         if !reference.is_tag() && !is_alias {
@@ -195,7 +202,7 @@ fn read_refs(repo: &Repository) -> Result<Refs, git2::Error> {
                 oid: commit.id(),
                 time: commit.time().seconds(),
                 remote: reference.is_remote(),
-                current: head.as_ref().is_some_and(|head| head.name_bytes() == reference.name_bytes()),
+                current,
             });
         }
         let kind = match () {
@@ -203,7 +210,10 @@ fn read_refs(repo: &Repository) -> Result<Refs, git2::Error> {
             _ if reference.is_remote() => LabelKind::Remote,
             _ => LabelKind::Tag,
         };
-        refs.labels.entry(commit.id()).or_default().push(Label::new(name, kind));
+        let labels = refs.labels.entry(commit.id()).or_default();
+        // 入りきらない名前は隠れるので、チェックアウト中のブランチを先頭に置く
+        let index = if current { 0 } else { labels.len() };
+        labels.insert(index, Label { current, ..Label::new(name, kind) });
     }
     refs.labels.values_mut().for_each(|labels| merge_remotes(labels, |name| remote_name(repo, name)));
     branches.sort_by(|a, b| b.time.cmp(&a.time).then_with(|| a.name.cmp(&b.name)));
@@ -665,6 +675,20 @@ mod tests {
         assert!(update.chunks.is_none());
         let branches: Vec<_> = update.refs.branches.iter().map(|it| (&*it.name, it.current)).collect();
         assert_eq!(branches, [("another", true), ("work", false)]);
+        let labels = |refs: &Refs| -> Vec<_> {
+            refs.labels[&merge.id()].iter().map(|it| (it.name.clone(), it.current)).collect()
+        };
+        assert_eq!(labels(&update.refs), [("another".into(), true), ("work".into(), false)]);
+        // 同じコミットにある別のブランチへ切り替えると、そちらが先頭に来る
+        repo.set_head("refs/heads/work").unwrap();
+        let switched = check_update(&dir, &update.refs).unwrap().unwrap();
+        assert_eq!(labels(&switched.refs), [("work".into(), true), ("another".into(), false)]);
+        // ブランチを介さないときだけ HEAD を出す
+        repo.set_head_detached(merge.id()).unwrap();
+        let detached = check_update(&dir, &update.refs).unwrap().unwrap();
+        let expected = [("HEAD".into(), true), ("another".into(), false), ("work".into(), false)];
+        assert_eq!(labels(&detached.refs), expected);
+        repo.set_head("refs/heads/another").unwrap();
         // コミットが増えたら、全行を返す
         let newer = commit(240, "newer", &[&merge]);
         repo.reference("refs/heads/work", newer.id(), true, "").unwrap();

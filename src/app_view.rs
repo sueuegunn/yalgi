@@ -673,9 +673,9 @@ fn chevron(open: bool) -> Svg {
 /// ローカルとリモートのアイコン。履歴の中の名前と、同じ絵と色の系統にする
 fn group_icon(group: &Group) -> Svg {
     let (data, color) = if group.remote {
-        (&include_bytes!("../assets/remote.svg")[..], 0xb48ef0)
+        (&include_bytes!("../assets/remote.svg")[..], 0x6aa9ee)
     } else {
-        (&include_bytes!("../assets/local.svg")[..], 0x7bc77e)
+        (&include_bytes!("../assets/local.svg")[..], 0xd0a040)
     };
     svg().flex_none().data(data).size(px(14.)).text_color(rgb(color))
 }

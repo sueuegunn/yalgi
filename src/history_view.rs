@@ -11,7 +11,7 @@ use futures::{StreamExt as _, channel::mpsc};
 use git2::{Oid, Repository};
 use gpui::{
     Along, AnyElement, App, Axis, Bounds, Context, DispatchPhase, Div, DragMoveEvent, EventEmitter, FocusHandle,
-    KeyDownEvent, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
+    FontWeight, KeyDownEvent, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
     ScrollDelta, ScrollEvent, SharedString, UniformListScrollHandle, Window, anchored, canvas, deferred, div, fill,
     point, prelude::*, px, rgb, rgba, size, svg, uniform_list,
 };
@@ -26,6 +26,7 @@ use crate::{
     history::{self, Branch, Event, History, Label, LabelKind, Refs},
     lines::{self, Line, Lines},
     overview::Overview,
+    remote_tags::{self, RemoteTags},
     scrollbar::{self, Wheel},
     settings::{Settings, ViewMode},
 };
@@ -33,6 +34,8 @@ use crate::{
 const ROW_HEIGHT: f32 = 24.;
 /// 名前の左右の余白と、名前どうしの間隔
 const NAME_PADDING: f32 = 4.;
+/// タグはカプセルの形にするので、丸い端に中身が寄りすぎないように広げる
+const TAG_PADDING: f32 = 7.;
 const NAME_GAP: f32 = 4.;
 const NAME_SIZE: f32 = 12.;
 /// 名前に付けるアイコンの大きさと、文字との間隔
@@ -48,6 +51,10 @@ const HASH_CHARS: usize = 8;
 const TRUNK_NAMES: [&str; 5] = ["main", "master", "origin/HEAD", "origin/main", "origin/master"];
 /// 選択中のブランチ名の色
 pub const BRANCH_COLOR: u32 = 0xf5b85a;
+/// 名前の背景の色。2 つ目はマウスを乗せたとき。両方にある名前は、黄と青を混ぜた緑にする
+const LOCAL_COLORS: (u32, u32) = (0x7d5a17, 0x96702a);
+const REMOTE_COLORS: (u32, u32) = (0x2c5c94, 0x3d72b0);
+const BOTH_COLORS: (u32, u32) = (0x37703f, 0x488a51);
 const INFO_CACHE_LIMIT: usize = 1000;
 
 #[derive(Clone)]
@@ -141,6 +148,9 @@ pub struct HistoryView {
     path: PathBuf,
     /// 変更を確認している最中か
     refreshing: bool,
+    remote_tags: RemoteTags,
+    /// リモートにタグを問い合わせている最中か
+    fetching_tags: bool,
     repo: Option<Repository>,
     history: History,
     settings: Settings,
@@ -158,7 +168,8 @@ pub struct HistoryView {
     menu: Option<Point<Pixels>>,
     /// 名前の付いたコミットごとに、名前を並べる各行がどこで終わるか
     name_ends: HashMap<Oid, Vec<usize>>,
-    char_widths: HashMap<char, f32>,
+    /// チェックアウト中のブランチに使う書体かどうかも分けた、文字の幅
+    char_widths: HashMap<(char, bool), f32>,
     state: LoadState,
     /// 目立たせているブランチの名前と、その履歴
     branch: Option<(String, Highlight)>,
@@ -221,6 +232,8 @@ impl HistoryView {
         Self {
             path,
             refreshing: false,
+            remote_tags: RemoteTags::default(),
+            fetching_tags: false,
             repo,
             history: History::default(),
             settings,
@@ -264,6 +277,7 @@ impl HistoryView {
             Event::Refs(refs) => {
                 self.history.refs = refs;
                 self.name_ends = self.wrap_names(cx);
+                self.fetch_remote_tags(cx);
             }
             Event::Append(chunks) => {
                 self.history.chunks.extend(chunks);
@@ -329,9 +343,32 @@ impl HistoryView {
                             this.texts.clear();
                         }
                         this.state = LoadState::Finished;
+                        this.fetch_remote_tags(cx);
                     }
                     Err(error) => this.state = LoadState::Failed(error.message().to_owned()),
                 }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// リモートにもあるかわからないタグと、ローカルにしかないタグがあれば、裏でリモートに問い合わせる。
+    /// どれもリモートにあるとわかったら、通信を増やさないように、もう問い合わせない。
+    fn fetch_remote_tags(&mut self, cx: &mut Context<Self>) {
+        let mut tags = self.history.refs.labels.values().flatten().filter(|label| label.kind == LabelKind::Tag);
+        if self.fetching_tags || self.bench.is_some() || tags.all(|tag| self.remote_tags.has(&tag.name)) {
+            return;
+        }
+        self.fetching_tags = true;
+        let path = self.path.clone();
+        let task = cx.background_executor().spawn(async move { remote_tags::fetch(&path) });
+        cx.spawn(async move |this, cx| {
+            let tags = task.await;
+            this.update(cx, |this, cx| {
+                this.fetching_tags = false;
+                this.remote_tags.update(tags);
                 cx.notify();
             })
             .ok();
@@ -373,17 +410,20 @@ impl HistoryView {
     fn wrap_names(&mut self, cx: &App) -> HashMap<Oid, Vec<usize>> {
         let max = if self.names_width > 0. { self.names_width } else { f32::INFINITY };
         let text_system = cx.text_system();
-        let font = text_system.resolve_font(&fonts::ui());
+        let [normal, current] = [fonts::ui(), fonts::ui().bold().italic()].map(|font| text_system.resolve_font(&font));
         let char_widths = &mut self.char_widths;
         let mut measure = |label: &Label| {
+            let font = if label.current { current } else { normal };
             let text: f32 = label
                 .name
                 .chars()
                 .map(|c| {
-                    *char_widths.entry(c).or_insert_with(|| text_system.layout_width(font, px(NAME_SIZE), c).into())
+                    *char_widths
+                        .entry((c, label.current))
+                        .or_insert_with(|| text_system.layout_width(font, px(NAME_SIZE), c).into())
                 })
                 .sum();
-            text.ceil() + 1. + NAME_PADDING * 2. + (ICON_SIZE + ICON_GAP) * icons(label).count() as f32
+            text.ceil() + 1. + name_padding(label) * 2. + (ICON_SIZE + ICON_GAP) * icons(label).count() as f32
         };
         let labels = &self.history.refs.labels;
         labels.iter().map(|(oid, names)| (*oid, lines::wrap(names.iter().map(&mut measure), NAME_GAP, max))).collect()
@@ -661,15 +701,18 @@ impl HistoryView {
         names
             .map(|(index, label)| {
                 let active = self.branch().is_some_and(|name| label.is(name));
-                // 選択中の行の青に埋もれない色にする
                 let (color, hover) = match label.kind {
-                    LabelKind::Head | LabelKind::Local => (0x3b5a3f, 0x4d7553),
-                    LabelKind::Remote => (0x57467d, 0x6d5a99),
-                    LabelKind::Tag => (0x4a4e57, 0x5e636e),
+                    LabelKind::Local if label.remote.is_some() => BOTH_COLORS,
+                    LabelKind::Local => LOCAL_COLORS,
+                    LabelKind::Remote => REMOTE_COLORS,
+                    LabelKind::Tag if self.remote_tags.has(&label.name) => BOTH_COLORS,
+                    LabelKind::Tag if self.remote_tags.lacks(&label.name) => LOCAL_COLORS,
+                    // リモートにもあるか、まだわからないタグと、どちらでもない `HEAD`
+                    LabelKind::Tag | LabelKind::Head => (0x4a4e57, 0x5e636e),
                 };
                 let text = if active { rgb(0x17191d) } else { rgb(0xe3e5e8) };
                 let icons = icons(&label).map(|data| svg().flex_none().data(data).size(px(ICON_SIZE)).text_color(text));
-                let name = label.name.clone();
+                let (name, current) = (label.name.clone(), label.current);
                 // 1 つで幅を超える名前だけは、末尾を省略する
                 div()
                     .id(index)
@@ -678,13 +721,14 @@ impl HistoryView {
                     .items_center()
                     .gap(px(ICON_GAP))
                     .max_w(px(self.names_width))
-                    .px(px(NAME_PADDING))
-                    .rounded_sm()
+                    .px(px(name_padding(&label)))
+                    .map(|this| if label.kind == LabelKind::Tag { this.rounded_full() } else { this.rounded_sm() })
                     .cursor_pointer()
                     .text_color(text)
                     .when(active, |this| this.bg(rgb(BRANCH_COLOR)))
                     .when(!active, |this| this.bg(rgb(color)).hover(|this| this.bg(rgb(hover))))
                     .text_size(px(NAME_SIZE))
+                    .when(current, |this| this.font_weight(FontWeight::BOLD).italic())
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
                         // まとめたリモートの名前で選んであっても、もう一度押せば解除する
@@ -693,6 +737,10 @@ impl HistoryView {
                     }))
                     .children(icons)
                     .child(div().min_w_0().truncate().child(name))
+                    // 名前の大きさが変わらないように、枠は上に重ねる
+                    .when(current, |this| {
+                        this.child(div().absolute().inset_0().rounded_sm().border_1().border_color(rgb(0xffffff)))
+                    })
                     .into_any_element()
             })
             .collect()
@@ -1090,7 +1138,11 @@ impl HistoryView {
                     .px(px(ROW_PADDING))
                     .gap(px(ROW_GAP))
                     .whitespace_nowrap()
-                    .when(selected, |this| this.bg(rgb(0x2f4a6d)))
+                    // 名前の色が埋もれないように、背景は灰色にして、左端の線で目立たせる
+                    .when(selected, |this| {
+                        let line = div().absolute().left_0().top_0().w(px(2.)).h_full().bg(rgb(0x4f9cf9));
+                        this.bg(rgb(0x383c45)).child(line)
+                    })
                     .when(!selected && hovered == Some(owner), |this| this.bg(rgb(0x2a2d33)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.selected = Some(oid);
@@ -1254,11 +1306,17 @@ impl HistoryView {
     }
 }
 
-/// 名前の前に付けるアイコン。ローカルは PC、リモートは雲。両方をまとめた名前には両方を付ける。
+fn name_padding(label: &Label) -> f32 {
+    if label.kind == LabelKind::Tag { TAG_PADDING } else { NAME_PADDING }
+}
+
+/// 名前の前に付けるアイコン。ローカルは PC、リモートは雲、タグは荷札。ローカルとリモートをまとめた名前には両方を付ける。
 fn icons(label: &Label) -> impl Iterator<Item = &'static [u8]> + use<> {
     let local = (label.kind == LabelKind::Local).then_some(&include_bytes!("../assets/local.svg")[..]);
     let remote = label.kind == LabelKind::Remote || label.remote.is_some();
-    local.into_iter().chain(remote.then_some(&include_bytes!("../assets/remote.svg")[..]))
+    let remote = remote.then_some(&include_bytes!("../assets/remote.svg")[..]);
+    let tag = (label.kind == LabelKind::Tag).then_some(&include_bytes!("../assets/tag.svg")[..]);
+    local.into_iter().chain(remote).chain(tag)
 }
 
 /// 列の境目をつかんでいる間、履歴の全体に重ねる。どこへ動かしても、カーソルの形を変えずに動きを受け取る。
