@@ -29,6 +29,7 @@ use crate::{
     remote_tags::{self, RemoteTags},
     scrollbar::{self, Wheel},
     settings::{Settings, ViewMode},
+    toolbar::TOOLBAR_HEIGHT,
 };
 
 const ROW_HEIGHT: f32 = 24.;
@@ -148,6 +149,8 @@ pub struct HistoryView {
     path: PathBuf,
     /// 変更を確認している最中か
     refreshing: bool,
+    /// 読んでいる最中に変更を確認するよう頼まれたので、終わったらもう一度確認するか
+    refresh_again: bool,
     /// 中身が変わったときだけ差し替える
     remote_tags: Arc<RemoteTags>,
     /// リモートにタグを問い合わせている最中か
@@ -233,6 +236,7 @@ impl HistoryView {
         Self {
             path,
             refreshing: false,
+            refresh_again: false,
             remote_tags: Arc::default(),
             fetching_tags: false,
             repo,
@@ -296,6 +300,9 @@ impl HistoryView {
                 if let Some(bench) = &mut self.bench {
                     bench.loaded = Some(self.started.elapsed());
                 }
+                if std::mem::take(&mut self.refresh_again) {
+                    self.refresh(cx);
+                }
             }
         }
         self.try_jump();
@@ -316,7 +323,11 @@ impl HistoryView {
 
     /// 外で変更されていないか裏で確認し、変わっていれば読み直す。
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
-        if self.refreshing || self.bench.is_some() || matches!(self.state, LoadState::Loading) {
+        if self.bench.is_some() {
+            return;
+        }
+        if self.refreshing || matches!(self.state, LoadState::Loading) {
+            self.refresh_again = true;
             return;
         }
         self.refreshing = true;
@@ -351,6 +362,9 @@ impl HistoryView {
                         this.fetch_remote_tags(cx);
                     }
                     Err(error) => this.state = LoadState::Failed(error.message().to_owned()),
+                }
+                if std::mem::take(&mut this.refresh_again) {
+                    this.refresh(cx);
                 }
                 cx.notify();
             })
@@ -1431,8 +1445,8 @@ impl Render for HistoryView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.fit_columns(window, cx);
         self.bench_step(window);
-        self.visible_lines =
-            ((f32::from(window.viewport_size().height) - ROW_HEIGHT - FOOTER_HEIGHT) / ROW_HEIGHT) as usize;
+        self.visible_lines = ((f32::from(window.viewport_size().height) - TOOLBAR_HEIGHT - ROW_HEIGHT - FOOTER_HEIGHT)
+            / ROW_HEIGHT) as usize;
         self.set_top_line(self.top_line());
         self.measure_graph();
         // 最後の行の下にも余りを空けられるように、空の行を 1 つ足す

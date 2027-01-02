@@ -25,6 +25,7 @@ use crate::{
     scrollbar::Wheel,
     settings::Settings,
     text_field::{FieldEvent, TextField},
+    toolbar::{Finished, TOOLBAR_HEIGHT, Toolbar, button, button_icon},
     workspace::{Workspaces, folder_name},
 };
 
@@ -87,6 +88,8 @@ pub struct AppView {
     adding: Option<(Entity<AddView>, Subscription)>,
     /// 開いている履歴は 1 つだけ。タブを増やしてもメモリが増えないように、切り替えたら捨てる
     history: Option<(Entity<HistoryView>, [Subscription; 2])>,
+    /// 開いているリポジトリを操作するボタン
+    toolbar: Option<(Entity<Toolbar>, Subscription)>,
     /// 一覧に出しているブランチとタグ
     branches: Arc<[Branch]>,
     remote_tags: Arc<RemoteTags>,
@@ -128,6 +131,7 @@ impl AppView {
             settings_file: config.map(|dir| dir.join("settings.txt")),
             adding: None,
             history: None,
+            toolbar: None,
             branches: Arc::default(),
             remote_tags: Arc::default(),
             branch_rows: None,
@@ -186,6 +190,9 @@ impl AppView {
                 && let Some((history, _)) = &this.history
             {
                 history.update(cx, |history, cx| history.refresh(cx));
+                if let Some((toolbar, _)) = &this.toolbar {
+                    toolbar.update(cx, |toolbar, cx| toolbar.refresh(cx));
+                }
             }
         })
         .detach();
@@ -220,11 +227,19 @@ impl AppView {
     fn open_active(&mut self, cx: &mut Context<Self>) {
         // 新しい履歴を読み始める前に、前の履歴を手放す
         self.history = None;
+        self.toolbar = None;
         self.branch_rows = None;
         self.branch_top = 0;
         self.search = None;
         if let Some(path) = self.repos.active_path() {
             let (path, started, bench) = (path.to_owned(), self.started, self.bench.take());
+            let toolbar = cx.new(|cx| Toolbar::new(path.clone(), cx));
+            let finished = cx.subscribe(&toolbar, |this, _, _: &Finished, cx| {
+                if let Some((history, _)) = &this.history {
+                    history.update(cx, |history, cx| history.refresh(cx));
+                }
+            });
+            self.toolbar = Some((toolbar, finished));
             let history = cx.new(|cx| HistoryView::new(path, self.settings, started, bench, cx));
             let changed = cx.observe(&history, |_, _, cx| cx.notify());
             let settings = cx.subscribe(&history, |this, _, SettingsChanged(settings), cx| {
@@ -582,6 +597,7 @@ impl AppView {
             .relative()
             .flex_none()
             .mr(px(-SEARCH_SHIFT))
+            .text_xs()
             .child(search.field.clone())
             .child(icon.absolute().top(px(1.)).right(px(1.)))
             .on_mouse_down_out(cx.listener(|this, event: &MouseDownEvent, window, cx| {
@@ -601,7 +617,7 @@ impl AppView {
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let header = |label: &'static str| {
-            div().flex().flex_none().items_center().justify_between().px_2().h(px(32.)).text_xs().child(label)
+            div().flex().flex_none().items_center().justify_between().px_2().h(px(TOOLBAR_HEIGHT)).child(label)
         };
         let repos: Vec<_> =
             self.repos.paths.iter().enumerate().map(|(index, path)| self.render_repo(index, path, cx)).collect();
@@ -642,16 +658,13 @@ impl AppView {
             .border_r_1()
             .border_color(rgb(0x2f3239))
             .child(
-                header("Repositories").child(
-                    div()
-                        .id("add")
-                        .px_2()
-                        .rounded_sm()
-                        .bg(rgb(0x2f3239))
+                header("Repositories").border_b_1().border_color(rgb(0x2f3239)).child(
+                    button("add")
                         .hover(|this| this.bg(rgb(0x3a3e46)))
                         .cursor_pointer()
                         .on_click(cx.listener(Self::open_add_view))
-                        .child("＋ Add"),
+                        .child(button_icon(include_bytes!("../assets/plus.svg")).text_color(rgb(0xe3e5e8)))
+                        .child("Add"),
                 ),
             )
             .children(
@@ -706,7 +719,13 @@ impl Render for AppView {
         self.update_branches(cx);
         let content = match (&self.adding, &self.history) {
             (Some((adding, _)), _) => adding.clone().into_any_element(),
-            (None, Some((history, _))) => history.clone().into_any_element(),
+            (None, Some((history, _))) => div()
+                .flex()
+                .flex_col()
+                .size_full()
+                .children(self.toolbar.as_ref().map(|(toolbar, _)| toolbar.clone()))
+                .child(div().flex_1().min_h_0().child(history.clone()))
+                .into_any_element(),
             (None, None) => div()
                 .flex()
                 .size_full()

@@ -6,6 +6,7 @@ mod branch_tree;
 mod columns;
 mod date;
 mod fonts;
+mod git;
 mod graph;
 mod graph_paint;
 mod history;
@@ -18,6 +19,7 @@ mod scrollbar;
 mod settings;
 mod storage;
 mod text_field;
+mod toolbar;
 mod workspace;
 
 use std::{path::PathBuf, time::Instant};

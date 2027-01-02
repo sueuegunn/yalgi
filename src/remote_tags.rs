@@ -3,13 +3,11 @@
 //! ブランチの `origin/main` のような写しがタグにはないので、リモートに問い合わせるしかない。
 //! 認証の設定をそのまま使えるように、git コマンドに任せる。
 
-use std::{
-    collections::BTreeSet,
-    path::Path,
-    process::{Command, Stdio},
-};
+use std::{collections::BTreeSet, path::Path};
 
 use git2::Repository;
+
+use crate::git;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RemoteTags {
@@ -64,21 +62,10 @@ pub fn fetch(path: &Path) -> RemoteTags {
 }
 
 fn list(git_dir: &Path, remote: &str) -> Option<Vec<String>> {
-    let mut command = Command::new("git");
+    let mut command = git::command();
     command.arg("--git-dir").arg(git_dir).args(["ls-remote", "--tags", "--refs", "--", remote]);
     // 裏で勝手に問い合わせるので、パスワードなどを尋ねる画面は出させない
-    command
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_ASKPASS", "")
-        .env("GCM_INTERACTIVE", "never")
-        .env("SSH_ASKPASS_REQUIRE", "never")
-        .stdin(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt as _;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
+    command.env("GIT_ASKPASS", "").env("GCM_INTERACTIVE", "never").env("SSH_ASKPASS_REQUIRE", "never");
     let output = command.output().ok().filter(|output| output.status.success())?;
     let text = String::from_utf8_lossy(&output.stdout);
     Some(text.lines().filter_map(|line| Some(line.split_once("\trefs/tags/")?.1.to_owned())).collect())
