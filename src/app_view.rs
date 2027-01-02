@@ -20,6 +20,7 @@ use crate::{
     fonts,
     history::Branch,
     history_view::{BRANCH_COLOR, HistoryView, SettingsChanged},
+    remote_tags::RemoteTags,
     repo_list::RepoList,
     scrollbar::Wheel,
     settings::Settings,
@@ -32,7 +33,7 @@ const BRANCH_HEIGHT: f32 = 24.;
 /// 検索の欄に入れられる文字数
 const SEARCH_CHARS: usize = 100;
 /// 広げた検索の欄の幅。右端のアイコンも含む
-const SEARCH_WIDTH: f32 = 166.;
+const SEARCH_WIDTH: f32 = 118.;
 const SEARCH_ICON: f32 = 22.;
 /// 虫眼鏡の絵の右端を、下に並ぶブランチの数の右端に揃えるため、アイコンの余白のぶん右へずらす
 const SEARCH_SHIFT: f32 = 6.;
@@ -86,8 +87,9 @@ pub struct AppView {
     adding: Option<(Entity<AddView>, Subscription)>,
     /// 開いている履歴は 1 つだけ。タブを増やしてもメモリが増えないように、切り替えたら捨てる
     history: Option<(Entity<HistoryView>, [Subscription; 2])>,
-    /// 一覧に出しているブランチ
+    /// 一覧に出しているブランチとタグ
     branches: Arc<[Branch]>,
+    remote_tags: Arc<RemoteTags>,
     /// ブランチの一覧の行。`None` なら作り直す
     branch_rows: Option<Vec<Row>>,
     /// 上へ隠れたぶんの行数
@@ -127,6 +129,7 @@ impl AppView {
             adding: None,
             history: None,
             branches: Arc::default(),
+            remote_tags: Arc::default(),
             branch_rows: None,
             branch_top: 0,
             branch_wheel: Wheel::default(),
@@ -377,18 +380,25 @@ impl AppView {
 
     /// ブランチか、フォルダの開け閉めが変わっていたら、一覧を作り直す。
     fn update_branches(&mut self, cx: &Context<Self>) {
-        let branches =
-            self.history.as_ref().map(|(history, _)| history.read(cx).branches().clone()).unwrap_or_default();
-        if self.branch_rows.is_none() || !Arc::ptr_eq(&branches, &self.branches) {
+        let (branches, remote_tags) = match &self.history {
+            Some((history, _)) => {
+                let history = history.read(cx);
+                (history.branches().clone(), history.remote_tags().clone())
+            }
+            None => Default::default(),
+        };
+        let same = Arc::ptr_eq(&branches, &self.branches) && Arc::ptr_eq(&remote_tags, &self.remote_tags);
+        if self.branch_rows.is_none() || !same {
             let toggled = self.repos.active_path().and_then(|path| self.toggled.get(path));
             let rows = match &self.search {
                 Some(search) if !self.query(cx).is_empty() => {
-                    branch_tree::rows(&branches, self.query(cx), &search.toggled)
+                    branch_tree::rows(&branches, &remote_tags, self.query(cx), &search.toggled)
                 }
-                _ => branch_tree::rows(&branches, "", toggled.unwrap_or(&HashSet::new())),
+                _ => branch_tree::rows(&branches, &remote_tags, "", toggled.unwrap_or(&HashSet::new())),
             };
             self.branch_rows = Some(rows);
             self.branches = branches;
+            self.remote_tags = remote_tags;
         }
     }
 
@@ -415,7 +425,7 @@ impl AppView {
             return;
         }
         let field = cx.new(|cx| {
-            let mut field = TextField::new("Search branches", SEARCH_CHARS, cx);
+            let mut field = TextField::new("Search", SEARCH_CHARS, cx);
             field.right_padding = SEARCH_ICON + 4.;
             field
         });
@@ -457,7 +467,7 @@ impl AppView {
         let visible = branch_tree::visible(rows, top, range.end);
         let stacked = (0..visible.len()).take_while(|line| visible[*line] != top + line).count();
         let selected = history.read(cx).branch();
-        let selected = selected.and_then(|name| self.branches.iter().find(|branch| branch.name == name));
+        let selected = selected.and_then(|name| self.branches.iter().find(|branch| branch.ref_name() == *name));
         let current = self.branches.iter().find(|branch| branch.current);
         let yellow = rgb(BRANCH_COLOR);
         range
@@ -484,25 +494,34 @@ impl AppView {
                 match &row.kind {
                     Kind::Group { group, count, open } => {
                         // 閉じたフォルダに隠れているブランチがわかるようにする
-                        let hides = |branch: Option<&Branch>| !open && branch.is_some_and(|it| group.contains(it));
+                        let hides = |branch: Option<&Branch>| {
+                            !open && branch.is_some_and(|it| group.contains(it, &self.remote_tags))
+                        };
                         let toggled = group.clone();
                         line.when(hides(selected), |this| this.text_color(yellow))
                             .on_click(cx.listener(move |this, _, _, cx| this.toggle_group(&toggled, new_top, cx)))
                             .child(chevron(*open))
-                            .when(row.parent.is_none(), |this| this.child(group_icon(group)))
+                            .when(group.path.is_empty(), |this| this.child(group_icon(group)))
                             // `/` でつながった長い名前は、終わりのほうが見分けに要る
                             .child(label.text_ellipsis_start().child(row.label.clone()))
                             .when(hides(current), |this| this.child(dot().child("●")))
                             .child(div().flex_none().text_xs().text_color(rgb(0xa0a4ab)).child(count.to_string()))
                     }
+                    // 指しているコミットが手元にないので、押しても何もしない
+                    Kind::RemoteTag => line
+                        .cursor_default()
+                        .text_color(rgb(0xa0a4ab))
+                        .child(dot())
+                        .child(label.child(row.label.clone())),
                     Kind::Branch(branch) => {
                         let branch = &self.branches[*branch];
-                        let (oid, name, history) = (branch.oid, branch.name.clone(), history.clone());
-                        let active = selected.is_some_and(|it| it.name == branch.name && it.remote == branch.remote);
+                        let (oid, name) = (branch.oid, branch.ref_name());
+                        let active = selected.is_some_and(|it| it.name == branch.name && it.kind == branch.kind);
+                        let history = history.clone();
                         line.when(active, |this| this.bg(rgb(0x2a2d33)).text_color(yellow))
                             .on_click(move |_, _, cx| {
                                 history.update(cx, |history, cx| {
-                                    if history.toggle_branch(&name, cx) {
+                                    if history.toggle_branch(name.clone(), cx) {
                                         history.show_commit(oid, cx);
                                     }
                                 })
@@ -610,7 +629,7 @@ impl AppView {
             .child(list.size_full())
             .when(count == 0 && !self.query(cx).is_empty(), |this| {
                 let note = div().absolute().top_0().left_0().px_2().text_xs().text_color(rgb(0xa0a4ab));
-                this.child(note.child("No matching branches"))
+                this.child(note.child("No matching branches or tags"))
             })
             .child(wheel_area.absolute().top_0().left_0().size_full());
         div()
@@ -656,7 +675,7 @@ impl AppView {
                     .on_drop(cx.listener(Self::drop_repo))
                     .children(repos),
             )
-            .child(header("Branch").border_t_1().border_color(rgb(0x2f3239)).child(self.render_search(cx)))
+            .child(header("Branch / Tag").border_t_1().border_color(rgb(0x2f3239)).child(self.render_search(cx)))
             .child(branches)
     }
 }
@@ -670,9 +689,11 @@ fn chevron(open: bool) -> Svg {
     svg().flex_none().data(data).size(px(12.)).text_color(rgb(0xa0a4ab))
 }
 
-/// ローカルとリモートのアイコン。履歴の中の名前と、同じ絵と色の系統にする
+/// 見出しのアイコン。履歴の中の名前と同じ絵にする
 fn group_icon(group: &Group) -> Svg {
-    let (data, color) = if group.remote {
+    let (data, color) = if group.tag {
+        (&include_bytes!("../assets/tag.svg")[..], 0xe3e5e8)
+    } else if group.remote {
         (&include_bytes!("../assets/remote.svg")[..], 0x6aa9ee)
     } else {
         (&include_bytes!("../assets/local.svg")[..], 0xd0a040)

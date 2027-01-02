@@ -4,22 +4,27 @@
 //! 認証の設定をそのまま使えるように、git コマンドに任せる。
 
 use std::{
-    collections::HashSet,
+    collections::BTreeSet,
     path::Path,
     process::{Command, Stdio},
 };
 
 use git2::Repository;
 
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RemoteTags {
     /// どれかのリモートにあるタグの名前
-    names: HashSet<String>,
+    names: BTreeSet<String>,
     /// すべてのリモートから答えが返ったか。そうでなければ、`names` にないタグのことはわからない
     complete: bool,
 }
 
 impl RemoteTags {
+    #[cfg(test)]
+    pub fn known(names: &[&str]) -> Self {
+        Self { names: names.iter().map(|name| name.to_string()).collect(), complete: true }
+    }
+
     pub fn has(&self, name: &str) -> bool {
         self.names.contains(name)
     }
@@ -27,6 +32,11 @@ impl RemoteTags {
     /// どのリモートにもないと確かめられたか
     pub fn lacks(&self, name: &str) -> bool {
         self.complete && !self.has(name)
+    }
+
+    /// 名前の順
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.names.iter().map(|name| &**name)
     }
 
     /// 新しい答えに置き換える。一部のリモートに繋がらなかったなら、前にわかったことを残す。

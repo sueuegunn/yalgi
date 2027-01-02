@@ -23,7 +23,7 @@ use crate::{
     fonts,
     graph::{self, Highlight, RowGraph},
     graph_paint::{BACKGROUND, DIM_OPACITY, LANE_WIDTH, lane_center, lane_color, paint_graph, paint_lines},
-    history::{self, Branch, Event, History, Label, LabelKind, Refs},
+    history::{self, Branch, Event, History, Label, LabelKind, RefName, Refs},
     lines::{self, Line, Lines},
     overview::Overview,
     remote_tags::{self, RemoteTags},
@@ -148,7 +148,8 @@ pub struct HistoryView {
     path: PathBuf,
     /// 変更を確認している最中か
     refreshing: bool,
-    remote_tags: RemoteTags,
+    /// 中身が変わったときだけ差し替える
+    remote_tags: Arc<RemoteTags>,
     /// リモートにタグを問い合わせている最中か
     fetching_tags: bool,
     repo: Option<Repository>,
@@ -171,8 +172,8 @@ pub struct HistoryView {
     /// チェックアウト中のブランチに使う書体かどうかも分けた、文字の幅
     char_widths: HashMap<(char, bool), f32>,
     state: LoadState,
-    /// 目立たせているブランチの名前と、その履歴
-    branch: Option<(String, Highlight)>,
+    /// 目立たせているブランチかタグの名前と、その履歴
+    branch: Option<(RefName, Highlight)>,
     selected: Option<Oid>,
     jump: Option<Jump>,
     texts: HashMap<Oid, RowText>,
@@ -232,7 +233,7 @@ impl HistoryView {
         Self {
             path,
             refreshing: false,
-            remote_tags: RemoteTags::default(),
+            remote_tags: Arc::default(),
             fetching_tags: false,
             repo,
             history: History::default(),
@@ -301,6 +302,10 @@ impl HistoryView {
         cx.notify();
     }
 
+    pub fn remote_tags(&self) -> &Arc<RemoteTags> {
+        &self.remote_tags
+    }
+
     pub fn branches(&self) -> &Arc<[Branch]> {
         &self.history.refs.branches
     }
@@ -354,11 +359,9 @@ impl HistoryView {
         .detach();
     }
 
-    /// リモートにもあるかわからないタグと、ローカルにしかないタグがあれば、裏でリモートに問い合わせる。
-    /// どれもリモートにあるとわかったら、通信を増やさないように、もう問い合わせない。
+    /// どのタグがリモートにあるかを、裏で問い合わせる。
     fn fetch_remote_tags(&mut self, cx: &mut Context<Self>) {
-        let mut tags = self.history.refs.labels.values().flatten().filter(|label| label.kind == LabelKind::Tag);
-        if self.fetching_tags || self.bench.is_some() || tags.all(|tag| self.remote_tags.has(&tag.name)) {
+        if self.fetching_tags || self.bench.is_some() {
             return;
         }
         self.fetching_tags = true;
@@ -368,8 +371,12 @@ impl HistoryView {
             let tags = task.await;
             this.update(cx, |this, cx| {
                 this.fetching_tags = false;
-                this.remote_tags.update(tags);
-                cx.notify();
+                let mut updated = RemoteTags::clone(&this.remote_tags);
+                updated.update(tags);
+                if updated != *this.remote_tags {
+                    this.remote_tags = Arc::new(updated);
+                    cx.notify();
+                }
             })
             .ok();
         })
@@ -455,10 +462,10 @@ impl HistoryView {
     }
 
     /// `name` に関連するコミットを調べ直す。もう無い名前なら、目立たせるのをやめる。
-    fn reset_branch(&mut self, name: Option<String>) {
+    fn reset_branch(&mut self, name: Option<RefName>) {
         self.branch = name.and_then(|name| {
             let labels = &self.history.refs.labels;
-            let (tip, _) = labels.iter().find(|(_, names)| names.iter().any(|label| label.is(&name)))?;
+            let (tip, _) = labels.iter().find(|(_, names)| names.iter().any(|label| label.matches(&name)))?;
             let is_trunk = |names: &[Label]| names.iter().any(|label| TRUNK_NAMES.iter().any(|name| label.is(name)));
             let trunks: Vec<_> = labels.iter().filter(|(_, names)| is_trunk(names)).map(|(oid, _)| *oid).collect();
             let highlight = Highlight::new(&self.shown().chunks, *tip, &trunks);
@@ -466,13 +473,13 @@ impl HistoryView {
         });
     }
 
-    pub fn branch(&self) -> Option<&str> {
-        self.branch.as_ref().map(|(name, _)| &**name)
+    pub fn branch(&self) -> Option<&RefName> {
+        self.branch.as_ref().map(|(name, _)| name)
     }
 
-    /// ブランチを選んで目立たせる。選択中のものなら解除する。解除したら `false` を返す。
-    pub fn toggle_branch(&mut self, name: &str, cx: &mut Context<Self>) -> bool {
-        let name = (self.branch() != Some(name)).then(|| name.to_owned());
+    /// ブランチかタグを選んで目立たせる。選択中のものなら解除する。解除したら `false` を返す。
+    pub fn toggle_branch(&mut self, name: RefName, cx: &mut Context<Self>) -> bool {
+        let name = (self.branch() != Some(&name)).then_some(name);
         self.reset_branch(name);
         cx.notify();
         self.branch.is_some()
@@ -700,7 +707,7 @@ impl HistoryView {
         let names = self.history.refs.labels[&oid][range].iter().cloned().enumerate();
         names
             .map(|(index, label)| {
-                let active = self.branch().is_some_and(|name| label.is(name));
+                let active = self.branch().is_some_and(|name| label.matches(name));
                 let (color, hover) = match label.kind {
                     LabelKind::Local if label.remote.is_some() => BOTH_COLORS,
                     LabelKind::Local => LOCAL_COLORS,
@@ -732,8 +739,10 @@ impl HistoryView {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
                         // まとめたリモートの名前で選んであっても、もう一度押せば解除する
-                        let selected = this.branch().filter(|name| label.is(name)).map(str::to_owned);
-                        this.toggle_branch(selected.as_deref().unwrap_or(&label.name), cx);
+                        let selected = this.branch().filter(|name| label.matches(name)).cloned();
+                        let tag = label.kind == LabelKind::Tag;
+                        let name = selected.unwrap_or_else(|| RefName { name: label.name.clone(), tag });
+                        this.toggle_branch(name, cx);
                     }))
                     .children(icons)
                     .child(div().min_w_0().truncate().child(name))

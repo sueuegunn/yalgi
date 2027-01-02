@@ -25,12 +25,12 @@ const EMIT_INTERVAL: Duration = Duration::from_millis(100);
 pub struct Refs {
     /// コミットごとの名前。すべてのコミットは、このどれかから辿り着ける
     pub labels: HashMap<Oid, Vec<Label>>,
-    /// ローカルとリモートのブランチ。最近コミットされた順
+    /// ローカルとリモートのブランチと、タグ。最近コミットされた順
     pub branches: Arc<[Branch]>,
     shallow: HashSet<Oid>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum LabelKind {
     /// ブランチを介さずにコミットを直接チェックアウトしているときの `HEAD`
     Head,
@@ -58,15 +58,34 @@ impl Label {
     pub fn is(&self, name: &str) -> bool {
         self.name == name || self.remote.as_deref() == Some(name)
     }
+
+    /// `target` の指す名前か。まとめたリモートブランチも含める
+    pub fn matches(&self, target: &RefName) -> bool {
+        (self.kind == LabelKind::Tag) == target.tag && self.is(&target.name)
+    }
 }
 
+/// 選んでいる名前。同じ名前のブランチとタグがあっても取り違えないように、種類も持つ
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RefName {
+    pub name: String,
+    pub tag: bool,
+}
+
+/// 左の一覧に並べる、ブランチかタグ
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Branch {
     pub name: String,
     pub oid: Oid,
     pub time: i64,
-    pub remote: bool,
+    pub kind: LabelKind,
     pub current: bool,
+}
+
+impl Branch {
+    pub fn ref_name(&self) -> RefName {
+        RefName { name: self.name.clone(), tag: self.kind == LabelKind::Tag }
+    }
 }
 
 pub enum Event {
@@ -196,20 +215,20 @@ fn read_refs(repo: &Repository) -> Result<Refs, git2::Error> {
         let current = head.as_ref().is_some_and(|head| head.name_bytes() == reference.name_bytes());
         // `origin/HEAD` は、既定のブランチを指しているだけなので除く
         let is_alias = reference.is_remote() && reference.kind() == Some(ReferenceType::Symbolic);
-        if !reference.is_tag() && !is_alias {
-            branches.push(Branch {
-                name: name.clone(),
-                oid: commit.id(),
-                time: commit.time().seconds(),
-                remote: reference.is_remote(),
-                current,
-            });
-        }
         let kind = match () {
             _ if reference.is_branch() => LabelKind::Local,
             _ if reference.is_remote() => LabelKind::Remote,
             _ => LabelKind::Tag,
         };
+        if !is_alias {
+            branches.push(Branch {
+                name: name.clone(),
+                oid: commit.id(),
+                time: commit.time().seconds(),
+                kind,
+                current,
+            });
+        }
         let labels = refs.labels.entry(commit.id()).or_default();
         // 入りきらない名前は隠れるので、チェックアウト中のブランチを先頭に置く
         let index = if current { 0 } else { labels.len() };
@@ -613,6 +632,9 @@ mod tests {
             ]
         );
         assert!(labels[2].is("main") && labels[2].is("origin/main") && !labels[2].is("fork/main"));
+        // 同じ名前でも、タグとブランチは区別する
+        let target = |tag| RefName { name: "origin/feature".into(), tag };
+        assert!(labels[5].matches(&target(true)) && !labels[5].matches(&target(false)));
     }
 
     #[test]
